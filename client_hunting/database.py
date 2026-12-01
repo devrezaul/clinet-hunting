@@ -552,7 +552,7 @@ class ClientHuntingDB:
         if not primary_email:
             emails = data.get("emails")
             if isinstance(emails, str):
-                primary_email = emails.replace("\\n", ",").split(",")[0].strip() if emails else ""
+                primary_email = emails.replace("\r\n", ",").replace("\n", ",").split(",")[0].strip() if emails else ""
             elif isinstance(emails, (list, tuple)):
                 primary_email = str(emails[0]).strip() if emails else ""
 
@@ -629,14 +629,14 @@ class ClientHuntingDB:
                         ).fetchone()
                         if row is not None:
                             owner_id = row["id"]
-                        elif fb_page_id not in (None, ""):
+                        if fb_page_id not in (None, "") and owner_id is None:
                             row = self._conn.execute(
                                 "SELECT id FROM records WHERE fb_page_id = ?",
                                 (fb_page_id,),
                             ).fetchone()
                             if row is not None:
                                 owner_id = row["id"]
-                        elif primary_email not in (None, ""):
+                        if primary_email not in (None, "") and owner_id is None:
                             row = self._conn.execute(
                                 "SELECT id FROM records WHERE emails LIKE ?",
                                 (f"%{primary_email}%",),
