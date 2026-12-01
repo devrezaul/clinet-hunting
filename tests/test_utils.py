@@ -1,5 +1,5 @@
 """Tests for client_hunting.utils."""
-from client_hunting.utils import canonical_store_url, sanitize_url
+from client_hunting.utils import canonical_store_url
 
 
 def test_canonical_store_url_http_to_https():

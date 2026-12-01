@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import logging
 from datetime import datetime, timezone
@@ -128,17 +129,12 @@ def canonical_store_url(url: str) -> str:
     url = url.strip()
     if not url:
         return ""
-    if "://" not in url:
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
         url = "https://" + url
     parsed = urlparse(url)
     scheme = "https"
     netloc = (parsed.netloc or "").lower()
     if netloc.startswith("www."):
         netloc = netloc[4:]
-    # Drop default-ish empty host handling: if netloc empty, try path as host
-    if not netloc and parsed.path:
-        # Handle inputs like "example.com/path" already prefixed? urlparse may
-        # treat whole thing as path if no scheme; but we added scheme above.
-        pass
     path = (parsed.path or "").rstrip("/")
     return urlunparse((scheme, netloc, path, "", "", ""))
