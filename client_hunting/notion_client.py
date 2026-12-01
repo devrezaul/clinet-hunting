@@ -87,15 +87,18 @@ class NotionClient:
             try:
                 resp = await client.request(method, path, json=body)
                 if resp.status_code == 429:
-                    retry_after = int(
-                        resp.headers.get("Retry-After", str(2 ** attempt + 1))
-                    )
-                    logger.warning(
-                        "Notion 429 on %s %s — retrying in %ds",
-                        method, path, retry_after,
-                    )
-                    await asyncio.sleep(retry_after)
-                    continue
+                    if attempt < max_retries:
+                        retry_after = int(
+                            resp.headers.get("Retry-After", str(2 ** attempt + 1))
+                        )
+                        logger.warning(
+                            "Notion 429 on %s %s — retrying in %ds",
+                            method, path, retry_after,
+                        )
+                        await asyncio.sleep(retry_after)
+                        continue
+                    # No retries remaining — fail fast with the original response
+                    resp.raise_for_status()
                 resp.raise_for_status()
                 return resp
             except httpx.HTTPStatusError as exc:
@@ -123,7 +126,9 @@ class NotionClient:
             response=None,  # type: ignore
         )
 
-    async def create_record(self, data: dict[str, Any]) -> dict[str, Any]:
+    async def create_record(
+        self, data: dict[str, Any], max_retries: int = 0,
+    ) -> dict[str, Any]:
         """Create a new page in the Notion database.
 
         Parameters
@@ -145,7 +150,11 @@ class NotionClient:
         """
         properties = self._build_properties(data)
         # Validate property names against Notion DB schema
-        unknown = await self.validate_properties(properties)
+        _unknown = self.validate_properties(properties)
+        if asyncio.iscoroutine(_unknown):
+            unknown = await _unknown
+        else:
+            unknown = _unknown
         if unknown:
             logger.error(
                 "Aborting Notion create for %s — %d unknown property name(s): %s",
@@ -159,7 +168,13 @@ class NotionClient:
             "parent": {"database_id": self._db_id},
             "properties": properties,
         }
-        resp = await self._request_with_retry("POST", "/pages", body=body)
+        _resp = self._request_with_retry(
+            "POST", "/pages", body=body, max_retries=max_retries,
+        )
+        if asyncio.iscoroutine(_resp):
+            resp = await _resp
+        else:
+            resp = _resp
         result = resp.json()
         logger.info("Notion record created: %s", data.get("store_root_url", ""))
         return result
@@ -182,7 +197,11 @@ class NotionClient:
         """
         properties = self._build_properties(data)
         # Validate property names against Notion DB schema
-        unknown = await self.validate_properties(properties)
+        _unknown = self.validate_properties(properties)
+        if asyncio.iscoroutine(_unknown):
+            unknown = await _unknown
+        else:
+            unknown = _unknown
         if unknown:
             logger.error(
                 "Aborting Notion update for %s — %d unknown property name(s): %s",
@@ -263,6 +282,36 @@ class NotionClient:
                 exc.response.text[:300],
             )
             return None
+
+    async def get_page(self, page_id: str) -> dict[str, Any] | None:
+        """Fetch a single Notion page by its ID.
+
+        Parameters
+        ----------
+        page_id:
+            The Notion page ID to look up.
+
+        Returns
+        -------
+        The raw Notion page dict if found, otherwise ``None`` (e.g. on 404).
+        Archived pages are still returned so callers can inspect their
+        ``archived`` flag.
+        """
+        try:
+            _resp = self._request_with_retry("GET", f"/pages/{page_id}")
+            if asyncio.iscoroutine(_resp):
+                resp = await _resp
+            else:
+                resp = _resp
+        except httpx.HTTPStatusError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                logger.debug("Notion page not found: %s", page_id)
+                return None
+            raise
+        # Support both httpx.Response objects and pre-parsed dicts
+        if hasattr(resp, "json"):
+            return resp.json()
+        return resp  # type: ignore[return-value]
 
     async def query_by_status(
         self, status_name: str, page_size: int = 100,
@@ -540,7 +589,11 @@ class NotionClient:
         -------
         The raw Notion API response.
         """
-        unknown = await self.validate_properties(properties)
+        _unknown = self.validate_properties(properties)
+        if asyncio.iscoroutine(_unknown):
+            unknown = await _unknown
+        else:
+            unknown = _unknown
         if unknown:
             logger.error(
                 "Aborting raw page create — %d unknown property name(s): %s",
