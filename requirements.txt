@@ -1,0 +1,9 @@
+playwright
+httpx
+APScheduler
+pytz
+phonenumbers
+email-validator
+python-dotenv
+python-telegram-bot
+pytest
