@@ -1583,6 +1583,12 @@ class ClientHuntingOrchestrator:
                     "Notion outbox status 'confirmed' for %s — skipping POST",
                     store_url,
                 )
+                # Task 7 fix: rows confirmed before this claim wiring (or via
+                # pre-fix ambiguity resolution) never reached a claiming path —
+                # the confirmed short-circuit is itself a successful Notion
+                # creation, so claim durable keys here (idempotent via
+                # INSERT OR IGNORE PK semantics from Task 3).
+                self._claim_durable_store_keys(record, store_url)
                 return
 
             page_id: str | None = outbox.get("page_id") if outbox else None
@@ -1596,6 +1602,9 @@ class ClientHuntingOrchestrator:
                         self._db.upsert_outbox(
                             record_id, page_id=resolved_page_id, status="confirmed",
                         )
+                    # Resolved ambiguity == successful Notion creation (the page
+                    # was found) — claim durable store keys on this success path.
+                    self._claim_durable_store_keys(record, store_url)
                     return
                 logger.info(
                     "Notion outbox status 'ambiguous' for %s — no page resolved, not reposting",

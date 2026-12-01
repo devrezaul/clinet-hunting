@@ -182,6 +182,62 @@ async def test_sync_timeout_does_not_claim_store_keys(db, monkeypatch):
 
 
 # ------------------------------------------------------------------
+# Task 7 fix — resolved ambiguity IS a successful Notion creation
+# ------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_sync_resolved_ambiguity_claims_store_keys(db, monkeypatch):
+    fake = _FakeNotionClient()
+    monkeypatch.setattr(orch_module, "NotionClient", lambda *a, **k: fake)
+    monkeypatch.setattr(orch_module, "NOTION_TOKEN", "test-token")
+    monkeypatch.setattr(orch_module, "NOTION_CLIENTS_HUNTING_DB", "test-db")
+
+    fake.find_existing.return_value = "page-123"
+    orch = _make_orchestrator(db)
+    record = _make_analyzed_record(db)
+    db.upsert_outbox(record["id"], status="ambiguous")
+
+    await orch._sync_to_notion(record)
+
+    fake.create_record.assert_not_awaited()
+    fake.find_existing.assert_awaited_once()
+    # Resolved ambiguity == successful Notion creation → durable keys claimed.
+    assert db.has_store_key("store_domain", "example.com")
+    assert db.has_store_key("fb_page_id", "9876543210")
+    assert db.has_store_key("primary_email", "hello@example.com")
+    outbox = db.get_outbox(record["id"])
+    assert outbox is not None
+    assert outbox["status"] == "confirmed"
+    assert outbox["page_id"] == "page-123"
+
+
+# ------------------------------------------------------------------
+# Task 7 fix — confirmed outbox rows must claim durable store keys
+# ------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_sync_confirmed_outbox_claims_store_keys(db, monkeypatch):
+    fake = _FakeNotionClient()
+    monkeypatch.setattr(orch_module, "NotionClient", lambda *a, **k: fake)
+    monkeypatch.setattr(orch_module, "NOTION_TOKEN", "test-token")
+    monkeypatch.setattr(orch_module, "NOTION_CLIENTS_HUNTING_DB", "test-db")
+
+    orch = _make_orchestrator(db)
+    record = _make_analyzed_record(db)
+    db.upsert_outbox(record["id"], status="confirmed")
+
+    await orch._sync_to_notion(record)
+
+    fake.create_record.assert_not_awaited()
+    fake.find_existing.assert_not_awaited()
+    # Rows confirmed before Task 7 (or via pre-fix resolution) never reached a
+    # claiming path — the confirmed short-circuit must claim durable keys.
+    assert db.has_store_key("store_domain", "example.com")
+    assert db.has_store_key("fb_page_id", "9876543210")
+    assert db.has_store_key("primary_email", "hello@example.com")
+
+
+# ------------------------------------------------------------------
 # Task 7 — store analysis: claim primary email key when available
 # ------------------------------------------------------------------
 
