@@ -8,8 +8,10 @@ from pathlib import Path
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 from client_hunting.config import DB_PATH
+from client_hunting.utils import canonical_store_url
 
 logger = logging.getLogger(__name__)
 
@@ -522,7 +524,7 @@ class ClientHuntingDB:
 
         Returns the row ID.
         """
-        store_root_url = data.get("store_root_url", "")
+        store_root_url = canonical_store_url(data.get("store_root_url", ""))
         country = data.get("country", "")
         resolved_niche = data.get("niche", niche)
 
@@ -539,6 +541,45 @@ class ClientHuntingDB:
             "emails": data.get("emails"),
             "error_log": data.get("error_log"),
         }
+
+        # Durable store keys to check (canonical keys + common aliases).
+        parsed_url = urlparse(store_root_url)
+        domain = (parsed_url.netloc or "").lower()
+        if domain.startswith("www."):
+            domain = domain[4:]
+        fb_page_id = data.get("fb_page_id")
+        primary_email = data.get("primary_email")
+        if not primary_email:
+            emails = data.get("emails")
+            if isinstance(emails, str):
+                primary_email = emails.replace("\\n", ",").split(",")[0].strip() if emails else ""
+            elif isinstance(emails, (list, tuple)):
+                primary_email = str(emails[0]).strip() if emails else ""
+
+        durable_checks: list[tuple[str, Any]] = []
+        for kt in ("store_root_url", "store_url", "url"):
+            durable_checks.append((kt, store_root_url))
+        if domain:
+            for kt in ("store_domain", "domain"):
+                durable_checks.append((kt, domain))
+        if fb_page_id not in (None, ""):
+            for kt in ("fb_page_id", "fb_page"):
+                durable_checks.append((kt, fb_page_id))
+        if primary_email not in (None, ""):
+            for kt in ("primary_email", "email", "primary_email_address"):
+                durable_checks.append((kt, primary_email))
+
+        # De-duplicate check pairs while preserving order.
+        seen_pairs: set[tuple[str, Any]] = set()
+        unique_checks: list[tuple[str, Any]] = []
+        for kt, kv in durable_checks:
+            if kv in (None, ""):
+                continue
+            key = (kt, kv)
+            if key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            unique_checks.append(key)
 
         with self._lock:
             # Global dedup: check if store_root_url already exists across any session
@@ -566,14 +607,72 @@ class ClientHuntingDB:
                     )
                     row_id = global_existing["id"]
             else:
-                fields["session_id"] = session_id
-                cols = ", ".join(fields.keys())
-                placeholders = ", ".join("?" for _ in fields)
-                cur = self._conn.execute(
-                    f"INSERT INTO records ({cols}) VALUES ({placeholders})",
-                    list(fields.values()),
-                )
-                row_id = cur.lastrowid
+                # Check durable store keys before inserting.
+                durable_exists = False
+                owner_id: Any = None
+                for kt, kv in unique_checks:
+                    row = self._conn.execute(
+                        "SELECT owner_record_id FROM store_keys WHERE key_type = ? AND key_value = ?",
+                        (kt, kv),
+                    ).fetchone()
+                    if row is not None:
+                        durable_exists = True
+                        owner_id = row["owner_record_id"]
+                        break
+
+                if durable_exists:
+                    if owner_id is None:
+                        # Fallback: locate an existing record by canonical url / fb_page_id / email / domain.
+                        row = self._conn.execute(
+                            "SELECT id FROM records WHERE store_root_url = ?",
+                            (store_root_url,),
+                        ).fetchone()
+                        if row is not None:
+                            owner_id = row["id"]
+                        elif fb_page_id not in (None, ""):
+                            row = self._conn.execute(
+                                "SELECT id FROM records WHERE fb_page_id = ?",
+                                (fb_page_id,),
+                            ).fetchone()
+                            if row is not None:
+                                owner_id = row["id"]
+                        elif primary_email not in (None, ""):
+                            row = self._conn.execute(
+                                "SELECT id FROM records WHERE emails LIKE ?",
+                                (f"%{primary_email}%",),
+                            ).fetchone()
+                            if row is not None:
+                                owner_id = row["id"]
+                        if owner_id is None and domain:
+                            rows = self._conn.execute(
+                                "SELECT id, store_root_url FROM records"
+                            ).fetchall()
+                            for r in rows:
+                                try:
+                                    r_domain = (urlparse(r["store_root_url"]).netloc or "").lower()
+                                    if r_domain.startswith("www."):
+                                        r_domain = r_domain[4:]
+                                    if r_domain and r_domain == domain:
+                                        owner_id = r["id"]
+                                        break
+                                except Exception:
+                                    continue
+                    if owner_id is None:
+                        owner_id = 0
+                    logger.info(
+                        "Cross-session dedup (durable store key): store_root_url=%s already claimed, skipping",
+                        store_root_url,
+                    )
+                    row_id = owner_id
+                else:
+                    fields["session_id"] = session_id
+                    cols = ", ".join(fields.keys())
+                    placeholders = ", ".join("?" for _ in fields)
+                    cur = self._conn.execute(
+                        f"INSERT INTO records ({cols}) VALUES ({placeholders})",
+                        list(fields.values()),
+                    )
+                    row_id = cur.lastrowid
 
             # Accumulate niche in record_niches junction table
             if row_id and resolved_niche:
