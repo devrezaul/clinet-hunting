@@ -12,15 +12,13 @@ load_dotenv()
 # Paths
 # ---------------------------------------------------------------------------
 CLIENT_HUNTING_DIR: Path = (
-    Path(__file__).resolve().parent.parent.parent / "data" / "client_hunting"
+    Path(__file__).resolve().parent.parent / "data" / "client_hunting"
 )
-CLIENT_HUNTING_DIR.mkdir(parents=True, exist_ok=True)
 
 # Per spec: database lives under /data/databases/
 DB_DIR: Path = (
-    Path(__file__).resolve().parent.parent.parent / "data" / "databases"
+    Path(__file__).resolve().parent.parent / "data" / "databases"
 )
-DB_DIR.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------
 # Notion
@@ -70,7 +68,7 @@ DB_PATH: Path = DB_DIR / "client_hunting.db"
 # Log file
 # ---------------------------------------------------------------------------
 LOGS_DIR: Path = (
-    Path(__file__).resolve().parent.parent.parent / "logs"
+    Path(__file__).resolve().parent.parent / "logs"
 )
 CLIENT_HUNTING_LOG_PATH: Path = LOGS_DIR / "client_hunting.log"
 

@@ -29,6 +29,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from client_hunting.config import DB_PATH
@@ -52,6 +53,7 @@ class HuntingControl:
 
     def __init__(self, db_path: str | None = None) -> None:
         self._path = str(db_path or DB_PATH)
+        Path(self._path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row

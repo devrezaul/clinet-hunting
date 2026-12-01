@@ -8,7 +8,7 @@ Verifies:
   5. Scheduler config matches .env
 
 Usage:
-    cd /home/rezaul/Assistant
+    cd /home/rezaul/Assistant/Client Hunting
     python -m client_hunting.validate_pipeline
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 # Ensure project root is on sys.path
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 

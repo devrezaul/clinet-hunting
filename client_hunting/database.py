@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from pathlib import Path
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -109,6 +110,7 @@ class ClientHuntingDB:
 
     def __init__(self, db_path: str | None = None) -> None:
         self._path = str(db_path or DB_PATH)
+        Path(self._path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row

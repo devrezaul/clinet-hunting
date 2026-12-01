@@ -31,7 +31,7 @@ from datetime import datetime
 from pathlib import Path
 
 # Ensure project root is importable when launched via ``python -m``.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytz
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
