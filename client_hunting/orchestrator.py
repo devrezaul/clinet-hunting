@@ -23,6 +23,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -1318,6 +1319,47 @@ class ClientHuntingOrchestrator:
     # Phase 5 — Store Qualification & Enrichment
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _canonical_domain(store_url: str) -> str:
+        """Return the bare canonical domain for a store URL (www stripped)."""
+        parsed = urlparse(store_url or "")
+        domain = (parsed.netloc or "").lower()
+        if domain.startswith("www."):
+            domain = domain[4:]
+        return domain
+
+    def _claim_durable_store_keys(
+        self, record: dict[str, Any], store_url: str,
+    ) -> None:
+        """Claim durable store keys for *record* after a successful sync.
+
+        Keys claimed (key_type → key_value):
+            * ``store_domain`` → canonical bare domain of the store URL
+            * ``fb_page_id``   → Facebook page ID
+            * ``primary_email`` → primary lead email
+
+        MUST only be called on success paths (new Notion page created, or an
+        existing page adopted + confirmed).  Never before Notion confirms —
+        failed or ambiguous syncs must not claim keys.
+        """
+        keys: dict[str, Any] = {}
+        domain = self._canonical_domain(store_url)
+        if domain:
+            keys["store_domain"] = domain
+        fb_page_id = str(record.get("fb_page_id") or "").strip()
+        if fb_page_id:
+            keys["fb_page_id"] = fb_page_id
+        primary_email = str(record.get("primary_email") or "").strip()
+        if primary_email:
+            keys["primary_email"] = primary_email
+        if not keys:
+            return
+        logger.info(
+            "Claiming durable store keys after successful Notion sync: %s",
+            sorted(keys),
+        )
+        self._db.claim_store_keys(record.get("id"), keys)
+
     async def _qualify_and_enrich_store(
         self, session_id: str, record: dict[str, Any]
     ) -> None:
@@ -1428,6 +1470,17 @@ class ClientHuntingOrchestrator:
             primary_email=primary_email,
         )
 
+        # Task 7: when store analysis yields a primary email that is newly
+        # available (previously unknown/empty), claim the durable email key so
+        # later Notion syncs and cross-session dedupe use it.
+        existing_primary = str(record.get("primary_email") or "").strip()
+        if primary_email and primary_email != existing_primary:
+            logger.info(
+                "Primary email now available for %s — claiming email key",
+                store_root_url,
+            )
+            self._db.claim_store_keys(record.get("id"), {"primary_email": primary_email})
+
         logger.info(
             "Store analysis: %s → products=%d emails=%s",
             store_root_url,
@@ -1452,6 +1505,12 @@ class ClientHuntingOrchestrator:
           outbox row is marked ``confirmed`` (with the new page id).
         * On POST failure (e.g. timeout) with no page id, the outbox row is
           marked ``ambiguous`` and the POST is never retried automatically.
+
+        On any successful outcome (new page created, or an existing page
+        adopted + confirmed) the durable store keys for the record
+        (``store_domain``, ``fb_page_id``, ``primary_email``) are claimed via
+        ``ClientHuntingDB.claim_store_keys`` — keys are never claimed before
+        Notion confirms.
 
         Fields mapped to Notion DB schema:
             Task (title): {store_root_url} | {country_full_name}
@@ -1561,6 +1620,8 @@ class ClientHuntingOrchestrator:
                     self._db.upsert_outbox(
                         record_id, page_id=page_id, status="confirmed",
                     )
+                # Successful sync (page adopted) — claim durable keys.
+                self._claim_durable_store_keys(record, store_url)
                 logger.info("Notion record already exists for %s — skipping", store_url)
                 return
 
@@ -1583,6 +1644,8 @@ class ClientHuntingOrchestrator:
             new_page_id = result.get("id") if isinstance(result, dict) else None
             if record_id is not None:
                 self._db.upsert_outbox(record_id, page_id=new_page_id, status="confirmed")
+            # Notion creation succeeded — claim durable store keys.
+            self._claim_durable_store_keys(record, store_url)
             logger.info("Notion lead created: %s", title)
             return
         except Exception as exc:
