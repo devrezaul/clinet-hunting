@@ -1442,6 +1442,17 @@ class ClientHuntingOrchestrator:
     async def _sync_to_notion(self, record: dict[str, Any]) -> None:
         """Create a Notion lead record from a qualified store record.
 
+        Deletion-safe, exactly-once Notion sync backed by the durable SQLite
+        outbox (``notion_outbox``).  Notion is treated as a disposable
+        projection — SQLite is the authoritative dedupe source of truth.
+
+        * Outbox statuses (``pending`` / ``confirmed`` / ``ambiguous`` /
+          ``removed``) drive reconciliation before any POST.
+        * A single POST is attempted with ``max_retries=0``; on success the
+          outbox row is marked ``confirmed`` (with the new page id).
+        * On POST failure (e.g. timeout) with no page id, the outbox row is
+          marked ``ambiguous`` and the POST is never retried automatically.
+
         Fields mapped to Notion DB schema:
             Task (title): {store_root_url} | {country_full_name}
             Status:      New Leads
@@ -1458,6 +1469,7 @@ class ClientHuntingOrchestrator:
             logger.debug("Notion not configured — skipping sync")
             return
 
+        store_url = record.get("store_root_url", "")
         country_code = record.get("country", "")
         country_name = COUNTRY_NAMES.get(country_code, country_code)
         country_full_name = f"{country_code} - {country_name}" if country_code else country_name
@@ -1492,19 +1504,73 @@ class ClientHuntingOrchestrator:
             ),
         )
         try:
-            # Check for existing Notion record to avoid duplicates
-            store_url = record.get("store_root_url", "")
-            existing_page_id = await notion.find_existing(store_url)
-            if existing_page_id:
+            record_id = record.get("id")
+
+            # --- Outbox reconciliation before POST ---
+            outbox = self._db.get_outbox(record_id) if record_id is not None else None
+            status = outbox.get("status") if outbox else "pending"
+
+            if status == "removed":
+                # Notion card deleted — SQLite is authoritative, never recreate.
                 logger.info(
-                    "Notion record already exists for %s — skipping",
+                    "Notion outbox status 'removed' for %s — skipping sync (no recreate)",
                     store_url,
                 )
                 return
-            await notion.create_record(notion_data)
-            logger.info(
-                "Notion lead created: %s", title,
-            )
+
+            if status == "confirmed":
+                # Already created + confirmed in a previous run — nothing to do.
+                logger.info(
+                    "Notion outbox status 'confirmed' for %s — skipping POST",
+                    store_url,
+                )
+                return
+
+            page_id: str | None = outbox.get("page_id") if outbox else None
+
+            if status == "ambiguous":
+                # Timed-out POST with no page id — never auto-repost; resolve
+                # from the Notion page lookup (archive fallback is manual).
+                resolved_page_id = page_id or await notion.find_existing(store_url)
+                if resolved_page_id:
+                    if record_id is not None:
+                        self._db.upsert_outbox(
+                            record_id, page_id=resolved_page_id, status="confirmed",
+                        )
+                    return
+                logger.info(
+                    "Notion outbox status 'ambiguous' for %s — no page resolved, not reposting",
+                    store_url,
+                )
+                return
+
+            # Secondary guard: Notion Store URL query before POST.
+            if page_id is None:
+                page_id = await notion.find_existing(store_url)
+
+            if page_id:
+                # Existing live Notion page — dedupe hit; adopt + confirm.
+                if record_id is not None:
+                    self._db.upsert_outbox(
+                        record_id, page_id=page_id, status="confirmed",
+                    )
+                logger.info("Notion record already exists for %s — skipping", store_url)
+                return
+
+            # POST exactly once (max_retries=0 → single attempt, exactly once).
+            try:
+                result = await notion.create_record(notion_data, max_retries=0)
+            except Exception as exc:
+                # Timeout (or failure) with no page id → mark ambiguous, do not auto-repost.
+                logger.warning("Notion POST failed for %s: %s", store_url, exc)
+                if record_id is not None:
+                    self._db.upsert_outbox(record_id, status="ambiguous")
+                raise
+            new_page_id = result.get("id") if isinstance(result, dict) else None
+            if record_id is not None:
+                self._db.upsert_outbox(record_id, page_id=new_page_id, status="confirmed")
+            logger.info("Notion lead created: %s", title)
+            return
         except Exception as exc:
             # Capture Notion API response body for 4xx errors
             extra = ""
@@ -1512,7 +1578,7 @@ class ClientHuntingOrchestrator:
                 extra = f" | body={exc.response.text[:500]}"
             logger.warning(
                 "Notion sync failed for %s: %s%s",
-                record.get("store_root_url", ""), exc, extra,
+                store_url, exc, extra,
             )
             raise
         finally:
