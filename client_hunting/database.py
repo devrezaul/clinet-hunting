@@ -99,6 +99,40 @@ CREATE TABLE IF NOT EXISTS record_niches (
     session_id  TEXT NOT NULL,
     PRIMARY KEY (record_id, niche)
 );
+
+CREATE TABLE IF NOT EXISTS store_keys (
+    key_type         TEXT NOT NULL,
+    key_value        TEXT NOT NULL,
+    owner_record_id  INTEGER,
+    created_at       TEXT NOT NULL,
+    PRIMARY KEY (key_type, key_value)
+);
+
+CREATE TABLE IF NOT EXISTS notion_outbox (
+    record_id    INTEGER PRIMARY KEY,
+    page_id      TEXT,
+    run_id       TEXT,
+    status       TEXT NOT NULL DEFAULT 'pending',
+    created_at   TEXT NOT NULL,
+    confirmed_at TEXT,
+    removed_at   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS post_attempts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    record_id   INTEGER,
+    run_id      TEXT,
+    state       TEXT,
+    error       TEXT,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS global_key_hashes (
+    key_hash    TEXT NOT NULL,
+    key_type    TEXT,
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (key_hash, key_type)
+);
 """
 
 
@@ -758,6 +792,155 @@ class ClientHuntingDB:
             "countries_completed": session["current_country_idx"] if session else 0,
             "countries_total": session["countries_total"] if session else 0,
         }
+
+    # ------------------------------------------------------------------
+    # Durable dedupe helpers
+    # ------------------------------------------------------------------
+
+    def has_store_key(self, key_type: str, key_value: Any) -> bool:
+        """Return ``True`` if a store key has already been claimed."""
+        if key_value is None or key_value == "":
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM store_keys WHERE key_type = ? AND key_value = ?",
+                (key_type, key_value),
+            ).fetchone()
+        return row is not None
+
+    def claim_store_keys(
+        self,
+        record_id: Any,
+        keys: Any,
+        created_at: str | None = None,
+    ) -> int:
+        """Claim one or more durable store keys for *record_id*.
+
+        *keys* may be a mapping ``{key_type: key_value}``, an iterable of
+        ``(key_type, key_value)`` pairs, or an iterable of dicts with
+        ``key_type``/``key_value`` (or ``type``/``value``) keys.  Returns the
+        number of newly inserted rows.
+        """
+        now = created_at or datetime.now(timezone.utc).isoformat()
+        pairs: list[tuple[Any, Any]] = []
+        if isinstance(keys, dict):
+            for kt, kv in keys.items():
+                pairs.append((kt, kv))
+        elif isinstance(keys, (list, tuple, set)):
+            for item in keys:
+                if isinstance(item, dict):
+                    kt = (
+                        item.get("key_type")
+                        if "key_type" in item
+                        else item.get("type", item.get("key"))
+                    )
+                    kv = (
+                        item.get("key_value")
+                        if "key_value" in item
+                        else item.get("value", item.get("val"))
+                    )
+                    pairs.append((kt, kv))
+                elif isinstance(item, (tuple, list)):
+                    if len(item) >= 2:
+                        pairs.append((item[0], item[1]))
+                    elif len(item) == 1:
+                        pairs.append((None, item[0]))
+                else:
+                    pairs.append((None, item))
+        else:
+            pairs.append((None, keys))
+
+        inserted = 0
+        with self._lock:
+            for kt, kv in pairs:
+                if kv is None or kv == "":
+                    continue
+                if kt is None:
+                    kt = "store_key"
+                try:
+                    cur = self._conn.execute(
+                        """INSERT OR IGNORE INTO store_keys
+                           (key_type, key_value, owner_record_id, created_at)
+                           VALUES (?, ?, ?, ?)""",
+                        (kt, kv, record_id, now),
+                    )
+                    inserted += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                except sqlite3.IntegrityError:
+                    pass
+            self._conn.commit()
+        return inserted
+
+    def get_outbox(self, record_id: Any) -> dict[str, Any] | None:
+        """Return the outbox row for *record_id*, or ``None``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM notion_outbox WHERE record_id = ?",
+                (record_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def upsert_outbox(
+        self,
+        record_id: Any,
+        page_id: Any = None,
+        run_id: Any = None,
+        status: str | None = None,
+        created_at: str | None = None,
+        confirmed_at: str | None = None,
+        removed_at: str | None = None,
+        **extra: Any,
+    ) -> None:
+        """Insert or update a Notion outbox row."""
+        if status is None:
+            status = "pending"
+        now = datetime.now(timezone.utc).isoformat()
+        if created_at is None:
+            created_at = now
+        # Allow extra/aliased fields
+        if "page" in extra and page_id is None:
+            page_id = extra.pop("page")
+        if "run" in extra and run_id is None:
+            run_id = extra.pop("run")
+
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO notion_outbox
+                   (record_id, page_id, run_id, status, created_at, confirmed_at, removed_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(record_id) DO UPDATE SET
+                       page_id      = COALESCE(excluded.page_id, notion_outbox.page_id),
+                       run_id       = COALESCE(excluded.run_id, notion_outbox.run_id),
+                       status       = excluded.status,
+                       created_at   = COALESCE(notion_outbox.created_at, excluded.created_at),
+                       confirmed_at = COALESCE(excluded.confirmed_at, notion_outbox.confirmed_at),
+                       removed_at   = COALESCE(excluded.removed_at, notion_outbox.removed_at)""",
+                (record_id, page_id, run_id, status, created_at, confirmed_at, removed_at),
+            )
+            self._conn.commit()
+
+    def mark_outbox_removed(
+        self,
+        record_id: Any,
+        page_id: Any = None,
+        removed_at: str | None = None,
+    ) -> None:
+        """Mark an outbox row as ``removed`` (Notion card deleted)."""
+        ts = removed_at or datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            cur = self._conn.execute(
+                """UPDATE notion_outbox
+                   SET status = 'removed', removed_at = ?, page_id = COALESCE(?, page_id)
+                   WHERE record_id = ?""",
+                (ts, page_id, record_id),
+            )
+            if cur.rowcount == 0:
+                self._conn.execute(
+                    """INSERT INTO notion_outbox
+                       (record_id, page_id, run_id, status, created_at, removed_at)
+                       VALUES (?, ?, NULL, 'removed', ?, ?)""",
+                    (record_id, page_id, ts, ts),
+                )
+            self._conn.commit()
 
     # ------------------------------------------------------------------
     # Cleanup
