@@ -6,7 +6,7 @@ import secrets
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from client_hunting.config import NICHES_FILE, COUNTRIES_FILE
 
@@ -115,3 +115,30 @@ def _load_string_list(path: Path, label: str) -> list[str]:
     except (FileNotFoundError, json.JSONDecodeError, OSError) as exc:
         logger.warning("Failed to load %s: %s", label, exc)
         return []
+
+
+def canonical_store_url(url: str) -> str:
+    """Return a canonical form of a store URL for deduplication.
+
+    Normalises scheme (to ``https``), host (lowercase, strip leading
+    ``www.``), trailing slashes, query string, and fragment.
+    """
+    if not isinstance(url, str):
+        url = "" if url is None else str(url)
+    url = url.strip()
+    if not url:
+        return ""
+    if "://" not in url:
+        url = "https://" + url
+    parsed = urlparse(url)
+    scheme = "https"
+    netloc = (parsed.netloc or "").lower()
+    if netloc.startswith("www."):
+        netloc = netloc[4:]
+    # Drop default-ish empty host handling: if netloc empty, try path as host
+    if not netloc and parsed.path:
+        # Handle inputs like "example.com/path" already prefixed? urlparse may
+        # treat whole thing as path if no scheme; but we added scheme above.
+        pass
+    path = (parsed.path or "").rstrip("/")
+    return urlunparse((scheme, netloc, path, "", "", ""))
