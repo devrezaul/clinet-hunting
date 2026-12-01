@@ -891,8 +891,6 @@ class ClientHuntingDB:
         **extra: Any,
     ) -> None:
         """Insert or update a Notion outbox row."""
-        if status is None:
-            status = "pending"
         now = datetime.now(timezone.utc).isoformat()
         if created_at is None:
             created_at = now
@@ -906,15 +904,16 @@ class ClientHuntingDB:
             self._conn.execute(
                 """INSERT INTO notion_outbox
                    (record_id, page_id, run_id, status, created_at, confirmed_at, removed_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   VALUES (?, ?, ?, COALESCE(?, 'pending'), ?, ?, ?)
                    ON CONFLICT(record_id) DO UPDATE SET
                        page_id      = COALESCE(excluded.page_id, notion_outbox.page_id),
                        run_id       = COALESCE(excluded.run_id, notion_outbox.run_id),
-                       status       = excluded.status,
+                       status       = CASE WHEN ? IS NULL THEN notion_outbox.status ELSE ? END,
                        created_at   = COALESCE(notion_outbox.created_at, excluded.created_at),
                        confirmed_at = COALESCE(excluded.confirmed_at, notion_outbox.confirmed_at),
                        removed_at   = COALESCE(excluded.removed_at, notion_outbox.removed_at)""",
-                (record_id, page_id, run_id, status, created_at, confirmed_at, removed_at),
+                (record_id, page_id, run_id, status, created_at, confirmed_at, removed_at,
+                 status, status),
             )
             self._conn.commit()
 
