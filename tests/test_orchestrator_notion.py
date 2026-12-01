@@ -157,7 +157,8 @@ async def test_sync_ambiguous_outbox_does_not_auto_repost(db, monkeypatch):
     record = _make_analyzed_record(db)
     fake.find_existing.return_value = None
 
-    await orch._sync_to_notion(record)
+    with pytest.raises(Exception):
+        await orch._sync_to_notion(record)
 
     fake.create_record.assert_not_awaited()
     outbox = db.get_outbox(record["id"])
@@ -215,3 +216,103 @@ async def test_sync_timeout_without_page_id_marks_ambiguous(db, monkeypatch):
     outbox = db.get_outbox(record["id"])
     assert outbox is not None
     assert outbox["status"] == "ambiguous"
+
+
+# ------------------------------------------------------------------
+# Unresolved ambiguity → must propagate (Phase 6 must not mark Done)
+# ------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_sync_unresolved_ambiguity_raises(monkeypatch, db):
+    fake = _FakeNotionClient()
+    monkeypatch.setattr(orch_module, "NotionClient", lambda *a, **k: fake)
+    monkeypatch.setattr(orch_module, "NOTION_TOKEN", "test-token")
+    monkeypatch.setattr(orch_module, "NOTION_CLIENTS_HUNTING_DB", "test-db")
+
+    fake.find_existing.return_value = None
+    orch = _make_orchestrator(db)
+    record = _make_analyzed_record(db)
+    db.upsert_outbox(record["id"], status="ambiguous")
+
+    with pytest.raises(Exception):
+        await orch._sync_to_notion(record)
+
+    # No POST should be attempted for unresolved ambiguity.
+    fake.create_record.assert_not_awaited()
+    outbox = db.get_outbox(record["id"])
+    assert outbox is not None
+    assert outbox["status"] == "ambiguous"
+
+
+# ------------------------------------------------------------------
+# Phase 6 caller: unresolved ambiguity must NOT mark Done / checkpoint
+# ------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_phase6_not_mark_done_or_checkpoint_on_unresolved_ambiguity(monkeypatch, db):
+    fake = _FakeNotionClient()
+    monkeypatch.setattr(orch_module, "NotionClient", lambda *a, **k: fake)
+    monkeypatch.setattr(orch_module, "NOTION_TOKEN", "test-token")
+    monkeypatch.setattr(orch_module, "NOTION_CLIENTS_HUNTING_DB", "test-db")
+    fake.find_existing.return_value = None
+
+    orch = _make_orchestrator(db)
+    orch._connectivity.wait_for_online = AsyncMock(return_value=None)
+
+    # Position the session so Phase 6 runs against an "Analyzed" record
+    # without re-running scraping / FB enrichment / store analysis.
+    db.create_session("s-phase6", "US", 1)
+    db.save_checkpoint("s-phase6", "fashion", "stored", ["https://example.com"], country="US")
+    db.upsert_niche_progress("s-phase6", "fashion", "shopify_check", "completed", country="US")
+    db.upsert_niche_progress("s-phase6", "fashion", "fb_enrichment", "completed", country="US")
+    record_id = db.store_record(
+        "s-phase6",
+        "fashion",
+        {
+            "fb_page_url": "https://www.facebook.com/teststore",
+            "store_root_url": "https://example.com",
+            "country": "US",
+            "niche": "fashion",
+            "status": "Analyzed",
+        },
+    )
+    db.upsert_outbox(record_id, status="ambiguous")
+
+    await orch._run_niche_pipeline("s-phase6", "fashion", "US")
+
+    # Unresolved ambiguity → sync failed → record must NOT be marked Done.
+    outbox = db.get_outbox(record_id)
+    assert outbox is not None
+    assert outbox["status"] == "ambiguous"
+    records = db.get_records_by_status("s-phase6", "Analyzed")
+    assert records, "record must remain in 'Analyzed' when ambiguity stays unresolved"
+    # No notion_sync checkpoint may be saved for a failed sync.
+    assert (
+        db.get_checkpoint("s-phase6", "fashion", "notion_sync", country="US") is None
+    )
+
+
+# ------------------------------------------------------------------
+# Non-timeout create_record error → outbox must NOT be marked ambiguous
+# ------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_sync_non_timeout_error_not_marked_ambiguous(monkeypatch, db):
+    fake = _FakeNotionClient()
+    monkeypatch.setattr(orch_module, "NotionClient", lambda *a, **k: fake)
+    monkeypatch.setattr(orch_module, "NOTION_TOKEN", "test-token")
+    monkeypatch.setattr(orch_module, "NOTION_CLIENTS_HUNTING_DB", "test-db")
+
+    fake.create_record.side_effect = ValueError("Unknown Notion property name(s): Bad")
+    orch = _make_orchestrator(db)
+    record = _make_analyzed_record(db)
+    db.upsert_outbox(record["id"], status="pending")
+
+    with pytest.raises(ValueError):
+        await orch._sync_to_notion(record)
+
+    fake.create_record.assert_awaited_once()
+    outbox = db.get_outbox(record["id"])
+    assert outbox is not None
+    # Only timeouts are ambiguity; other errors must leave status pending.
+    assert outbox["status"] == "pending"

@@ -1542,7 +1542,14 @@ class ClientHuntingOrchestrator:
                     "Notion outbox status 'ambiguous' for %s — no page resolved, not reposting",
                     store_url,
                 )
-                return
+                # Unresolved ambiguity is a sync FAILURE, not a success: propagate
+                # so the Phase 6 caller routes through its except-branch (error
+                # tracking, no 'Done' mark, no checkpoint save). The next run retries
+                # resolution via the Notion page lookup (find_existing).
+                raise RuntimeError(
+                    f"Notion outbox status 'ambiguous' for {store_url} — "
+                    f"no Notion page could be resolved"
+                )
 
             # Secondary guard: Notion Store URL query before POST.
             if page_id is None:
@@ -1558,11 +1565,18 @@ class ClientHuntingOrchestrator:
                 return
 
             # POST exactly once (max_retries=0 → single attempt, exactly once).
+            # Only transport-level failures (timeouts / network errors) are treated
+            # as ambiguity; any other error propagates without marking the outbox
+            # so the secondary-guard + pending retry logic governs on the next run.
             try:
                 result = await notion.create_record(notion_data, max_retries=0)
-            except Exception as exc:
-                # Timeout (or failure) with no page id → mark ambiguous, do not auto-repost.
-                logger.warning("Notion POST failed for %s: %s", store_url, exc)
+            except httpx.TransportError as exc:
+                # Ambiguity is a transport-level timeout concept: only timeouts
+                # (httpx.TimeoutException) or network transport errors (both
+                # surface as httpx.TransportError) with no resolved page id mean
+                # the POST outcome is unknown. Mark ambiguous (no auto-repost) and
+                # propagate so the Phase 6 caller does not mark the record Done.
+                logger.warning("Notion POST timed out for %s: %s", store_url, exc)
                 if record_id is not None:
                     self._db.upsert_outbox(record_id, status="ambiguous")
                 raise
