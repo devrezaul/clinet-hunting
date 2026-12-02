@@ -25,9 +25,11 @@ import sys
 
 from playwright.sync_api import sync_playwright
 
-_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if _PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, _PROJECT_ROOT)
+# Ensure the repository root (parent of client_hunting/) is importable when
+# this helper is executed as a subprocess: python scrape_helper.py ...
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from client_hunting.scraper import FacebookScraper
 
