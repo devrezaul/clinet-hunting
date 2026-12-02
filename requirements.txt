@@ -6,4 +6,6 @@ phonenumbers
 email-validator
 python-dotenv
 python-telegram-bot
+beautifulsoup4
 pytest
+PyYAML
