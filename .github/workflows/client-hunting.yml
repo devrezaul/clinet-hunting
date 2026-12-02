@@ -1,0 +1,132 @@
+name: Client Hunting
+
+on:
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: client-hunting
+  cancel-in-progress: false
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    env:
+      NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+      NOTION_CLIENTS_HUNTING_DB: ${{ secrets.NOTION_CLIENTS_HUNTING_DB }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      STATE_REPO: ${{ secrets.STATE_REPO }}
+      STATE_REPO_TOKEN: ${{ secrets.STATE_REPO_TOKEN }}
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Restore state
+        env:
+          STATE_REPO: ${{ secrets.STATE_REPO }}
+          STATE_REPO_TOKEN: ${{ secrets.STATE_REPO_TOKEN }}
+        run: |
+          python - <<'PY'
+          from client_hunting.config import DB_PATH
+          from client_hunting import state_sync
+          state_sync.restore_state(str(DB_PATH))
+          PY
+
+      - name: Load hash ledger
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from client_hunting.database import ClientHuntingDB
+          from client_hunting.config import DB_PATH
+          from client_hunting import state_sync
+          db = ClientHuntingDB(db_path=str(DB_PATH))
+          try:
+              state_sync.load_global_hashes(db, Path('state/store_key_hashes.txt'))
+          finally:
+              db.close()
+          PY
+
+      - name: Run client hunting
+        id: hunt
+        run: |
+          set -e
+          python -m client_hunting run --max-runtime 6000
+
+      - name: Export hash ledger
+        if: always()
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from client_hunting.database import ClientHuntingDB
+          from client_hunting.config import DB_PATH
+          from client_hunting import state_sync
+          db = ClientHuntingDB(db_path=str(DB_PATH))
+          try:
+              state_sync.export_global_hashes(db, Path('state/store_key_hashes.txt'))
+          finally:
+              db.close()
+          PY
+
+      - name: Save state
+        if: always()
+        env:
+          STATE_REPO: ${{ secrets.STATE_REPO }}
+          STATE_REPO_TOKEN: ${{ secrets.STATE_REPO_TOKEN }}
+        run: |
+          python - <<'PY'
+          from client_hunting.config import DB_PATH
+          from client_hunting import state_sync
+          state_sync.save_state(str(DB_PATH))
+          PY
+
+      - name: Commit hash ledger
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/store_key_hashes.txt || true
+          git diff --cached --quiet || git commit -m "chore: update store key hash ledger [skip ci]"
+          git push || true
+
+      - name: Self-dispatch when incomplete
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json, os, subprocess
+          from client_hunting.database import ClientHuntingDB
+          from client_hunting.config import DB_PATH
+          db = ClientHuntingDB(db_path=str(DB_PATH))
+          try:
+              row = db._conn.execute("SELECT status FROM sessions ORDER BY rowid DESC LIMIT 1").fetchone()
+              incomplete = bool(row and row['status'] != 'completed')
+          finally:
+              db.close()
+          print(json.dumps({'incomplete': incomplete}))
+          if incomplete:
+              subprocess.run(['gh','workflow','run','client-hunting.yml','--repo',os.environ['GITHUB_REPOSITORY'],'--ref',os.environ.get('GITHUB_REF_NAME','main')], check=False)
+          PY
