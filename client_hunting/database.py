@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import sqlite3
 from pathlib import Path
@@ -896,14 +897,26 @@ class ClientHuntingDB:
     # Durable dedupe helpers
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _hash_store_key(key_type: str, key_value: Any) -> str:
+        raw = f"{str(key_type).strip().lower()}:{str(key_value).strip().lower()}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
     def has_store_key(self, key_type: str, key_value: Any) -> bool:
         """Return ``True`` if a store key has already been claimed."""
         if key_value is None or key_value == "":
             return False
+        key_hash = self._hash_store_key(key_type, key_value)
         with self._lock:
             row = self._conn.execute(
                 "SELECT 1 FROM store_keys WHERE key_type = ? AND key_value = ?",
                 (key_type, key_value),
+            ).fetchone()
+            if row is not None:
+                return True
+            row = self._conn.execute(
+                "SELECT 1 FROM global_key_hashes WHERE key_hash = ? AND key_type = ?",
+                (key_hash, str(key_type)),
             ).fetchone()
         return row is not None
 
@@ -964,6 +977,12 @@ class ClientHuntingDB:
                         (kt, kv, record_id, now),
                     )
                     inserted += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                    key_hash = self._hash_store_key(kt, kv)
+                    self._conn.execute(
+                        """INSERT OR IGNORE INTO global_key_hashes(key_hash, key_type, created_at)
+                           VALUES (?, ?, ?)""",
+                        (key_hash, str(kt), now),
+                    )
                 except sqlite3.IntegrityError:
                     pass
             self._conn.commit()

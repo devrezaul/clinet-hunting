@@ -1,16 +1,8 @@
 """Entry point for ``python -m client_hunting``."""
 from __future__ import annotations
 
-import argparse
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        prog="client_hunting",
-        description="Facebook Ad Library Client Hunting tool.",
-    )
-    parser.parse_args()
+from .cli import main
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
