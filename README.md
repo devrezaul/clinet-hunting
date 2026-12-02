@@ -57,8 +57,10 @@ Optional (only for external/private-state-repo mode; not needed when using this 
 
 ## Workflow behavior
 
-`.github/workflows/client-hunting.yml` runs every 2 hours (`0 */2 * * *`) and on `workflow_dispatch`.
-It uses a concurrency lock, installs Playwright Chromium, loads the hash ledger, runs
-`python -m client_hunting run --max-runtime 6000`, exports the hash ledger, commits runtime state
-(DB + hash ledger) back to `main` with `[skip ci]`, and self-dispatches when the latest session is incomplete.
+`.github/workflows/client-hunting.yml` runs on `workflow_dispatch` (no cron schedule).
+It uses a concurrency lock (`cancel-in-progress: false`), installs Playwright Chromium, loads the hash ledger, and runs
+`python -m client_hunting run --max-runtime 6000`. Before the job ends, it checks whether the latest session is incomplete;
+if so, it dispatches the next `client-hunting.yml` run (skipping dispatch if another run is already queued/in-progress).
+The dispatched run waits in the queue because of the concurrency group and starts immediately once the current run finishes.
+The workflow exports the hash ledger and commits runtime state (DB + hash ledger) back to `main` with `[skip ci]`.
 No personal PAT is required for same-repo state; the workflow uses the built-in `GITHUB_TOKEN` with `contents: write`.

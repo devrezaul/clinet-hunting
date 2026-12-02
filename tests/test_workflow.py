@@ -11,11 +11,10 @@ def test_client_hunting_workflow_contract():
     assert wf.exists(), "workflow file missing"
     data = yaml.safe_load(wf.read_text())
 
-    # cron + manual dispatch
+    # manual dispatch only (no cron); next run is self-dispatched near end
     on = data.get("on") or data.get(True) or {}
     assert "workflow_dispatch" in on
-    cron = on.get("schedule", [{}])[0].get("cron", "")
-    assert "0 */2 * * *" in cron or "*/120" in cron or cron  # basic scheduled presence
+    assert "schedule" not in on
 
     # concurrency
     conc = data.get("concurrency", {})
@@ -34,6 +33,7 @@ def test_client_hunting_workflow_contract():
     assert "save" in text.lower()
     assert "store_key_hashes" in text
     assert "client_hunting.db" in text
-    assert "workflow_dispatch" in text or "gh workflow run" in text
+    assert "dispatches the next" in text.lower() or "gh workflow run" in text or "workflow_dispatch" in text
+    assert "Dispatch next run if incomplete" in text
     # run command / max runtime
-    assert "client_hunting" in text
+    assert "client_hunting run --max-runtime 6000" in text
