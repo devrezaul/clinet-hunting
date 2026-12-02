@@ -1,7 +1,8 @@
 # Clinet Hunting
 
-Standalone Facebook Ad Library client hunting tool. Runs 24/7 on GitHub Actions,
-updates Notion, and reports privately to Telegram.
+Standalone Facebook Ad Library client-hunting tool. Runs on GitHub Actions (or locally),
+updates a Notion board, and sends private Telegram reports. SQLite is the authoritative
+dedupe source of truth; Notion is treated as a disposable projection.
 
 ## Local development
 
@@ -12,14 +13,21 @@ pip install -r requirements.txt
 playwright install chromium
 cp .env.example .env
 # fill in .env values
-python -m client_hunting --help
-pytest
+python -m client_hunting validate
+python -m client_hunting run --max-runtime 6000
+python -m client_hunting report
+pytest -q
 ```
+
+## Commands
+
+- `python -m client_hunting run --max-runtime SECONDS` — run the pipeline with a wall-clock budget
+- `python -m client_hunting report` — print latest session summary JSON
+- `python -m client_hunting validate` — validate data files and required env vars
 
 ## Tests
 
-Tests run without live credentials. Network-dependent and credential-dependent
-checks are skipped or mocked.
+Tests run without live credentials. Network/credential-dependent behavior is mocked or skipped.
 
 ```bash
 pytest -q
@@ -33,18 +41,20 @@ Configure these repository secrets:
 - `NOTION_CLIENTS_HUNTING_DB`
 - `TELEGRAM_BOT_TOKEN`
 - `TELEGRAM_CHAT_ID`
-- `STATE_REPO`
-- `STATE_REPO_TOKEN`
+- `STATE_REPO` (private state repo, e.g. `owner/repo`)
+- `STATE_REPO_TOKEN` (token with push access to the state repo)
 
-## State repository
+## State and dedupe
 
-Runtime SQLite state is synced to a private state repository using
-`STATE_REPO_TOKEN`. A GitHub Actions cache is used as a fallback. The durable
-hash ledger lives at `state/store_key_hashes.txt`.
+- Runtime SQLite DB: `data/databases/client_hunting.db` (synced via private state repo)
+- Durable hash ledger: `state/store_key_hashes.txt`
+- Store keys tracked: `store_domain`, `fb_page_id`, `primary_email`
+- Notion outbox statuses: `pending` / `confirmed` / `ambiguous` / `removed`
+- Notion create is single-attempt (`max_retries=0`); timeout/transport ambiguity is not auto-reposted
 
 ## Workflow behavior
 
-The workflow runs on a cron schedule every 2 hours and on manual dispatch.
-It uses a concurrency group to prevent overlapping runs, installs Playwright
-Chromium, restores state, runs the pipeline within a runtime budget, saves
-state, commits the hash ledger, and self-dispatches when a run does not finish.
+`.github/workflows/client-hunting.yml` runs every 2 hours (`0 */2 * * *`) and on `workflow_dispatch`.
+It uses a concurrency lock, installs Playwright Chromium, restores state, loads the hash ledger,
+runs `python -m client_hunting run --max-runtime 6000`, exports/saves state, commits the hash ledger,
+and self-dispatches when the latest session is incomplete.
