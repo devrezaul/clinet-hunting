@@ -1237,12 +1237,26 @@ class ClientHuntingOrchestrator:
                         parsed = self._parse_facebook_date(raw)
                         if parsed:
                             return parsed
-                        # ISO fallback
                         try:
                             dt = datetime.strptime(raw, "%Y-%m-%d")
                             return dt.strftime("%Y-%m-%d")
                         except Exception:
                             pass
+            # Generic fallback: find "Creation date" and look nearby for date
+            for src in (text or "", html or ""):
+                if not src or "creation" not in src.lower():
+                    continue
+                idx = src.lower().find("creation date")
+                if idx == -1:
+                    idx = src.lower().find("page created")
+                if idx == -1:
+                    continue
+                window = src[max(0, idx - 120): idx + 160]
+                m2 = re.search(r"(\d{1,2}\s+[A-Za-z]+(?:\s+\d{4})?)", window)
+                if m2:
+                    parsed = self._parse_facebook_date(m2.group(1).strip())
+                    if parsed:
+                        return parsed
             return ""
 
         async def _read_page_text(pg: Any) -> tuple[str, str]:
@@ -1312,35 +1326,44 @@ class ClientHuntingOrchestrator:
             # --- Extract fb_page_creation_date ---
             fb_page_creation_date = _extract_creation_date(text, html)
 
-            # If date missing, force the same UI flow on the active page:
-            # close popup -> About -> Page transparency -> read.
-            if not fb_page_creation_date:
-                try:
-                    base_url = fb_page_url.rstrip("/")
-                    await page.goto(base_url, wait_until="domcontentloaded", timeout=30000)
-                    await page.wait_for_timeout(2500)
-                    await _dismiss_fb_dialogs(page)
-                    await _click_tab(page, ["About"])
-                    await _dismiss_fb_dialogs(page)
-                    await _click_tab(page, ["Page transparency", "Transparency"])
-                    await page.wait_for_timeout(2500)
-                    await _dismiss_fb_dialogs(page)
-                    # scroll to render transparency section
+            async def _try_transparency_flow() -> tuple[str, str, str]:
+                # Follow user-confirmed flow: close popup -> About -> Page transparency
+                base_url = fb_page_url.rstrip("/")
+                await page.goto(base_url, wait_until="domcontentloaded", timeout=30000)
+                await page.wait_for_timeout(2500)
+                await _dismiss_fb_dialogs(page)
+                await _click_tab(page, ["About"])
+                await _dismiss_fb_dialogs(page)
+                clicked = await _click_tab(page, ["Page transparency", "Transparency"])
+                await page.wait_for_timeout(2500)
+                await _dismiss_fb_dialogs(page)
+                # also try scrolling the transparency section into view
+                if not clicked:
                     try:
-                        await page.evaluate("() => window.scrollTo(0, document.body.scrollHeight/2)")
+                        await page.evaluate("""() => {
+                          const el = Array.from(document.querySelectorAll('span,a,div'))
+                            .find(e => /page transparency/i.test(e.textContent||''));
+                          if (el) el.scrollIntoView({block:'center'});
+                        }""")
                         await page.wait_for_timeout(1000)
-                        await page.evaluate("() => window.scrollTo(0, 0)")
-                        await page.wait_for_timeout(500)
                     except Exception:
                         pass
-                    text2, html2 = await _read_page_text(page)
-                    if not fb_page_id:
-                        fb_page_id = _extract_id_from_text(text2, html2)
-                    fb_page_creation_date = _extract_creation_date(text2, html2) or fb_page_creation_date
+                t, h = await _read_page_text(page)
+                return _extract_id_from_text(t, h), _extract_creation_date(t, h), (t or "")
+
+            # If date missing, force the UI flow even when page_id is known.
+            if not fb_page_creation_date:
+                try:
+                    pid2, c2, t2 = await _try_transparency_flow()
+                    if not fb_page_id and pid2:
+                        fb_page_id = pid2
+                    if c2:
+                        fb_page_creation_date = c2
+                    text, html = t2, html
                 except Exception:
                     pass
 
-            # One more direct transparency attempt if still missing.
+            # Direct transparency URL attempt (after dismiss/click) if still missing.
             if not fb_page_creation_date:
                 try:
                     await page.goto(trans_url, wait_until="domcontentloaded", timeout=30000)
@@ -1352,6 +1375,7 @@ class ClientHuntingOrchestrator:
                     if not fb_page_id:
                         fb_page_id = _extract_id_from_text(text3, html3)
                     fb_page_creation_date = _extract_creation_date(text3, html3) or fb_page_creation_date
+                    text, html = text3, html3
                 except Exception:
                     pass
 
@@ -1513,12 +1537,16 @@ class ClientHuntingOrchestrator:
                 status="fb_checked",
                 **extra,
             )
-            logger.info(
-                "FB enrichment: %s → page_id=%s created=%s",
-                fb_page_url,
-                fb_page_id,
-                fb_page_creation_date or "?",
-            )
+            if not fb_page_creation_date:
+                logger.info(
+                    "FB enrichment: %s → page_id=%s created=? (creation date not parsed)",
+                    fb_page_url, fb_page_id,
+                )
+            else:
+                logger.info(
+                    "FB enrichment: %s → page_id=%s created=%s",
+                    fb_page_url, fb_page_id, fb_page_creation_date,
+                )
 
     @staticmethod
     def _extract_fb_page_emails(text: str) -> set[str]:
@@ -1637,9 +1665,9 @@ class ClientHuntingOrchestrator:
                 )
         else:
             logger.warning(
-                "Store %s: no Facebook creation date available "
+                "Store %s (fb=%s): no Facebook creation date available "
                 "— proceeding without age validation",
-                store_root_url,
+                store_root_url, record.get("fb_page_url", ""),
             )
 
         # ---- Store Analysis (spec lines 220-258) ----
