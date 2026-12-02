@@ -1089,12 +1089,16 @@ class ClientHuntingOrchestrator:
         if not fb_page_url:
             return ""
 
-        # Fast fallback: numeric Facebook profile/page URLs already contain the ID.
+        # Fallback: only trust numeric ID from URL for profile.php?id=... or /<digits>.
+        # /people/Name/<digits> often differs from real Page ID (transparency Page ID is authoritative).
         url_path_id = ""
         try:
-            m_url = re.search(r"facebook\.com/(?:profile\.php\?id=)?(\d{10,})", fb_page_url)
-            if m_url:
-                url_path_id = m_url.group(1)
+            m_profile = re.search(r"facebook\.com/profile\.php\?id=(\d{10,})", fb_page_url)
+            m_digits = re.search(r"facebook\.com/(\d{10,})(?:[/?#]|$)", fb_page_url)
+            if m_profile:
+                url_path_id = m_profile.group(1)
+            elif m_digits:
+                url_path_id = m_digits.group(1)
         except Exception:
             pass
 
@@ -1215,6 +1219,32 @@ class ClientHuntingOrchestrator:
                         return m.group(1)
             return ""
 
+        def _extract_creation_date(text: str, html: str = "") -> str:
+            patterns = [
+                r"(\d{1,2}\s+\w+(?:\s+\d{4})?)\s*\n\s*Creation\s*date",
+                r"Creation\s*date\s*[:\-]?\s*\n?\s*(\d{1,2}\s+\w+(?:\s+\d{4})?)",
+                r"Page\s*created\s*[:\-]?\s*(\d{1,2}\s+\w+(?:\s+\d{4})?)",
+                r"Created\s*on\s*[:\-]?\s*(\d{1,2}\s+\w+(?:\s+\d{4})?)",
+                r"(\d{4}-\d{2}-\d{2})\s*\n\s*Creation\s*date",
+            ]
+            for src in (text or "", html or ""):
+                if not src:
+                    continue
+                for pat in patterns:
+                    m = re.search(pat, src, re.IGNORECASE)
+                    if m:
+                        raw = m.group(1).strip()
+                        parsed = self._parse_facebook_date(raw)
+                        if parsed:
+                            return parsed
+                        # ISO fallback
+                        try:
+                            dt = datetime.strptime(raw, "%Y-%m-%d")
+                            return dt.strftime("%Y-%m-%d")
+                        except Exception:
+                            pass
+            return ""
+
         async def _read_page_text(pg: Any) -> tuple[str, str]:
             try:
                 text = await pg.evaluate("() => document.body.innerText || ''")
@@ -1280,29 +1310,50 @@ class ClientHuntingOrchestrator:
                     pass
 
             # --- Extract fb_page_creation_date ---
-            # Facebook currently shows: "7 March 2024\nCreation date"
-            # (date comes FIRST, then "Creation date" on the next line)
-            date_match = re.search(
-                r"(\d{1,2}\s+\w+(?:\s+\d{4})?)\s*\n\s*Creation\s*date",
-                text or "",
-                re.IGNORECASE,
-            )
-            # Fallback: old format "Page created 7 March 2024"
-            if not date_match:
-                date_match = re.search(
-                    r"Page\s*created[:\s]*(\d{1,2}\s+\w+(?:\s+\d{4})?)",
-                    text or "",
-                    re.IGNORECASE,
-                )
-            if not date_match and html:
-                date_match = re.search(
-                    r"(\d{1,2}\s+\w+(?:\s+\d{4})?)\s*\\n\s*Creation\s*date",
-                    html,
-                    re.IGNORECASE,
-                )
-            if date_match:
-                raw_date = date_match.group(1).strip()
-                fb_page_creation_date = self._parse_facebook_date(raw_date)
+            fb_page_creation_date = _extract_creation_date(text, html)
+
+            # If date missing, force the same UI flow on the active page:
+            # close popup -> About -> Page transparency -> read.
+            if not fb_page_creation_date:
+                try:
+                    base_url = fb_page_url.rstrip("/")
+                    await page.goto(base_url, wait_until="domcontentloaded", timeout=30000)
+                    await page.wait_for_timeout(2500)
+                    await _dismiss_fb_dialogs(page)
+                    await _click_tab(page, ["About"])
+                    await _dismiss_fb_dialogs(page)
+                    await _click_tab(page, ["Page transparency", "Transparency"])
+                    await page.wait_for_timeout(2500)
+                    await _dismiss_fb_dialogs(page)
+                    # scroll to render transparency section
+                    try:
+                        await page.evaluate("() => window.scrollTo(0, document.body.scrollHeight/2)")
+                        await page.wait_for_timeout(1000)
+                        await page.evaluate("() => window.scrollTo(0, 0)")
+                        await page.wait_for_timeout(500)
+                    except Exception:
+                        pass
+                    text2, html2 = await _read_page_text(page)
+                    if not fb_page_id:
+                        fb_page_id = _extract_id_from_text(text2, html2)
+                    fb_page_creation_date = _extract_creation_date(text2, html2) or fb_page_creation_date
+                except Exception:
+                    pass
+
+            # One more direct transparency attempt if still missing.
+            if not fb_page_creation_date:
+                try:
+                    await page.goto(trans_url, wait_until="domcontentloaded", timeout=30000)
+                    await page.wait_for_timeout(2500)
+                    await _dismiss_fb_dialogs(page)
+                    await _click_tab(page, ["Page transparency", "Transparency"])
+                    await page.wait_for_timeout(2000)
+                    text3, html3 = await _read_page_text(page)
+                    if not fb_page_id:
+                        fb_page_id = _extract_id_from_text(text3, html3)
+                    fb_page_creation_date = _extract_creation_date(text3, html3) or fb_page_creation_date
+                except Exception:
+                    pass
 
             # --- Build fb_ad_library_link ---
             if fb_page_id:
