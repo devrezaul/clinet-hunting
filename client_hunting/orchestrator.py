@@ -1220,17 +1220,24 @@ class ClientHuntingOrchestrator:
             return ""
 
         def _extract_creation_date(text: str, html: str = "") -> str:
-            patterns = [
-                r"(\d{1,2}\s+\w+(?:\s+\d{4})?)\s*\n\s*Creation\s*date",
-                r"Creation\s*date\s*[:\-]?\s*\n?\s*(\d{1,2}\s+\w+(?:\s+\d{4})?)",
-                r"Page\s*created\s*[:\-]?\s*(\d{1,2}\s+\w+(?:\s+\d{4})?)",
-                r"Created\s*on\s*[:\-]?\s*(\d{1,2}\s+\w+(?:\s+\d{4})?)",
-                r"(\d{4}-\d{2}-\d{2})\s*\n\s*Creation\s*date",
+            date_patterns = [
+                # "21 March 2025\nCreation date" — date BEFORE label
+                r"(\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\.?\s+\d{4})\s*\n?\s*Creation\s*date",
+                # "Creation date: 21 March 2025" — label BEFORE numeric-first date
+                r"Creation\s*date\s*[:\-]?\s*\n?\s*(\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\.?\s+\d{4}|\d{4}-\d{2}-\d{2})",
+                # "Creation date: March 21, 2025" — label BEFORE month-first date
+                r"Creation\s*date\s*[:\-]?\s*\n?\s*([A-Za-z]+\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s*\d{4})",
+                # "Page created 21 March 2025" / "Page created: March 21, 2025"
+                r"[Pp]age\s+created\s*[:\-]?\s*(\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\.?\s+\d{4}|[A-Za-z]+\s+\d{1,2}(?:st|nd|rd|th)?,?\s*\d{4})",
+                # "Created on 21 March 2025"
+                r"[Cc]reated\s+on\s*[:\-]?\s*(\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\.?\s+\d{4}|[A-Za-z]+\s+\d{1,2}(?:st|nd|rd|th)?,?\s*\d{4})",
+                # ISO: "2025-03-21\nCreation date"
+                r"(\d{4}-\d{2}-\d{2})\s*\n?\s*Creation\s*date",
             ]
             for src in (text or "", html or ""):
                 if not src:
                     continue
-                for pat in patterns:
+                for pat in date_patterns:
                     m = re.search(pat, src, re.IGNORECASE)
                     if m:
                         raw = m.group(1).strip()
@@ -1547,6 +1554,8 @@ class ClientHuntingOrchestrator:
                     "FB enrichment: %s → page_id=%s created=%s",
                     fb_page_url, fb_page_id, fb_page_creation_date,
                 )
+
+            return "fb_checked"
 
     @staticmethod
     def _extract_fb_page_emails(text: str) -> set[str]:
@@ -1943,8 +1952,11 @@ class ClientHuntingOrchestrator:
         """
         now = datetime.now(timezone.utc).replace(tzinfo=None)
 
-        # Try with year first
-        for fmt in ("%d %B %Y", "%d %b %Y"):
+        day_first_formats = ("%d %B %Y", "%d %b %Y")
+        month_first_formats = (
+            "%B %d, %Y", "%B %d %Y", "%b %d, %Y", "%b %d %Y",
+        )
+        for fmt in day_first_formats + month_first_formats:
             try:
                 dt = datetime.strptime(date_str, fmt)
                 return dt.strftime("%Y-%m-%d")
@@ -1952,7 +1964,8 @@ class ClientHuntingOrchestrator:
                 continue
 
         # Try without year — use current year, stepping back if future
-        for fmt in ("%d %B %Y", "%d %b %Y"):
+        year_optional_formats = day_first_formats + month_first_formats
+        for fmt in year_optional_formats:
             try:
                 dt = datetime.strptime(
                     f"{date_str} {now.year}", fmt,
