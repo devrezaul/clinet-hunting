@@ -69,6 +69,7 @@ from client_hunting.utils import (
     load_niches,
     load_countries,
     validate_data_files,
+    canonical_store_url,
 )
 try:
     from tools.error_tracker import log as track_error
@@ -552,6 +553,12 @@ class ClientHuntingOrchestrator:
         # Mark session complete
         self._db.update_session(session_id, status="completed")
         logger.info("Pipeline complete for session %s", session_id)
+        # Backfill: update any Notion cards that still have no email once
+        # every country is done. No extra reporting.
+        try:
+            await self.backfill_notion_emails()
+        except Exception as exc:
+            logger.warning("Notion email backfill failed: %s", exc)
         return True
 
     async def _run_niche_pipeline(
@@ -1627,6 +1634,250 @@ class ClientHuntingOrchestrator:
         )
         self._db.claim_store_keys(record.get("id"), keys)
 
+    def _emails_for_store_url(self, store_url: str) -> str:
+        """Best available comma-separated emails for a store from SQLite."""
+        canonical = canonical_store_url(store_url or "")
+        if not canonical:
+            return ""
+        try:
+            row = self._db._conn.execute(
+                "SELECT emails, primary_email FROM records WHERE store_root_url = ? LIMIT 1",
+                (canonical,),
+            ).fetchone()
+        except Exception:
+            return ""
+        if not row:
+            return ""
+        emails = (row["emails"] or "").strip()
+        if emails:
+            return emails
+        primary = (row["primary_email"] or "").strip() if row["primary_email"] is not None else ""
+        return primary
+
+    def _record_id_for_store_url(self, store_url: str) -> int | None:
+        """SQLite record id for a canonical store URL, if known."""
+        canonical = canonical_store_url(store_url or "")
+        if not canonical:
+            return None
+        try:
+            row = self._db._conn.execute(
+                "SELECT id FROM records WHERE store_root_url = ? LIMIT 1",
+                (canonical,),
+            ).fetchone()
+            return int(row["id"]) if row else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _notion_status_name(page: dict[str, Any]) -> str:
+        props = page.get("properties", {}) or {}
+        status = props.get("Status") or {}
+        stype = status.get("type")
+        if stype == "status":
+            return ((status.get("status") or {}).get("name") or "").strip()
+        if stype == "select":
+            return ((status.get("select") or {}).get("name") or "").strip()
+        # tolerate minimal test / API shapes
+        if isinstance(status.get("status"), dict):
+            return ((status.get("status") or {}).get("name") or "").strip()
+        if isinstance(status.get("select"), dict):
+            return ((status.get("select") or {}).get("name") or "").strip()
+        return ""
+
+    @staticmethod
+    def _is_new_today(page: dict[str, Any]) -> bool:
+        """True when Notion ``created_time`` is today in configured TIMEZONE."""
+        created_raw = (page.get("created_time") or "").strip()
+        if not created_raw:
+            return False
+        try:
+            tz = pytz.timezone(TIMEZONE)
+        except Exception:
+            tz = pytz.UTC
+        try:
+            created = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            return created.astimezone(tz).date() == datetime.now(tz).date()
+        except Exception:
+            return False
+
+    def _page_outbox_removed(self, page_id: str | None, store_url: str) -> bool:
+        """True if this Notion page / store is marked removed; never recreate."""
+        canonical = canonical_store_url(store_url or "")
+        try:
+            row = self._db._conn.execute(
+                """SELECT o.status
+                   FROM notion_outbox o
+                   LEFT JOIN records r ON r.id = o.record_id
+                   WHERE o.status = 'removed'
+                     AND (o.page_id = ? OR r.store_root_url = ?)
+                   LIMIT 1""",
+                (page_id or "", canonical),
+            ).fetchone()
+            return bool(row)
+        except Exception:
+            return False
+
+    async def _recover_store_emails(self, store_url: str) -> str:
+        """Rescan the Shopify/store site for emails when SQLite has none."""
+        if not store_url:
+            return ""
+        try:
+            analysis = await self._store_analyzer.analyze(
+                store_url,
+                should_stop=self._stop_event.is_set,
+            )
+        except Exception as exc:
+            logger.debug("Email rescrape failed for %s: %s", store_url, exc)
+            return ""
+        emails = (analysis.get("emails") or "").strip()
+        primary = (analysis.get("primary_email") or "").strip()
+        merged = {e.strip() for e in emails.split(",") if e.strip()}
+        if primary:
+            merged.add(primary)
+        for e in analysis.get("all_emails_ranked") or []:
+            if str(e).strip():
+                merged.add(str(e).strip())
+        return ", ".join(sorted(merged))
+
+    async def backfill_notion_emails(self, notion: Any = None) -> int:
+        """Backfill email for TODAY'S NEW ``New Leads`` cards only.
+
+        Scope (nothing else is touched):
+
+        * ``Status == "New Leads"``
+        * non-archived
+        * Notion ``created_time`` is **today** (configured ``TIMEZONE``)
+        * not marked ``notion_outbox`` ``removed``
+        * ``Emails`` rich-text is currently empty
+
+        Emails come from SQLite (``records.emails`` / ``primary_email``,
+        Facebook-page + Shopify merged by Phase 5) and, if missing, a
+        fresh store/Shopify rescan.  ``Emails`` is filled via
+        ``update_record``; never overwrites existing email; never
+        re-creates a page.
+
+        **Without email we don't need a card:** a today-only ``New Leads``
+        card that still has no email after rescan is archived
+        (``NotionClient.delete_record``) and, when SQLite knows it, marked
+        ``notion_outbox removed`` so it is never re-added.
+
+        Returns the number of cards updated with email.
+        """
+        if not NOTION_TOKEN or not NOTION_CLIENTS_HUNTING_DB:
+            return 0
+
+        own = notion is None
+        if own:
+            notion = NotionClient(
+                token=NOTION_TOKEN,
+                database_id=NOTION_CLIENTS_HUNTING_DB,
+                rate_limiter=TokenBucketRateLimiter(
+                    rate=NOTION_RATE_LIMIT_RPS, burst=NOTION_RATE_LIMIT_BURST,
+                ),
+            )
+
+        updated = 0
+        try:
+            query_by_status = getattr(notion, "query_by_status", None)
+            if query_by_status is None:
+                return 0
+            pages = await query_by_status("New Leads", page_size=100)
+            for page in pages or []:
+                if not isinstance(page, dict):
+                    continue
+                if page.get("archived"):
+                    continue
+                # ONLY today's newly added cards on New Leads
+                if self._notion_status_name(page) != "New Leads":
+                    continue
+                if not self._is_new_today(page):
+                    continue
+                page_id = page.get("id")
+                props = page.get("properties", {}) or {}
+                eprop = props.get("Emails") or {}
+                rich = eprop.get("rich_text") or []
+                existing = " ".join(
+                    (seg.get("plain_text") or seg.get("text", {}).get("content") or "")
+                    for seg in rich
+                ).strip()
+                if existing:
+                    continue  # already has an email; don't overwrite
+
+                store_prop = props.get("Store") or {}
+                store_url = store_prop.get("url") or ""
+                if self._page_outbox_removed(page_id, store_url):
+                    continue
+
+                emails_str = self._emails_for_store_url(store_url)
+                if not emails_str:
+                    emails_str = await self._recover_store_emails(store_url)
+
+                if emails_str:
+                    await self._ensure_notion_emails(notion, page_id, emails_str)
+                    updated += 1
+                    continue
+
+                # Without email we don't need a card — remove this TODAY-only card.
+                delete_record = getattr(notion, "delete_record", None)
+                if page_id and delete_record is not None:
+                    try:
+                        removed_ok = await delete_record(page_id)
+                    except Exception as exc:
+                        logger.warning("Notion remove no-email card failed for %s: %s", page_id, exc)
+                        removed_ok = False
+                    if removed_ok:
+                        record_id = self._record_id_for_store_url(store_url)
+                        if record_id is not None:
+                            self._db.mark_outbox_removed(record_id, page_id=page_id)
+                        logger.info("Removed no-email Notion card %s", page_id)
+        finally:
+            if own and notion is not None:
+                await notion.close()
+        return updated
+
+    async def _ensure_notion_emails(
+        self, notion: Any, page_id: str | None, emails_str: str,
+    ) -> None:
+        """Fill ``Emails`` on an existing Notion card when it has none.
+
+        Used on existing / already-confirmed / ambiguous-resolved pages so a
+        card created without email (or before any email was found) is updated
+        once emails are collected from Facebook + Shopify.  Never overwrites
+        an email already present on the card; never re-creates a page; no-op
+        when there is no email to add.
+        """
+        emails_str = (emails_str or "").strip()
+        if not page_id or not emails_str:
+            return
+
+        existing = ""
+        try:
+            get_page = getattr(notion, "get_page", None)
+            if get_page is not None:
+                page = await get_page(page_id)
+                if isinstance(page, dict) and page.get("archived"):
+                    return  # archived/deleted card — never update or recreate
+                props = (page or {}).get("properties", {}) if isinstance(page, dict) else {}
+                eprop = props.get("Emails") or {}
+                rich = eprop.get("rich_text") or []
+                existing = " ".join(
+                    (seg.get("plain_text") or seg.get("text", {}).get("content") or "")
+                    for seg in rich
+                ).strip()
+        except Exception as exc:
+            logger.debug("Could not read existing Emails for %s: %s", page_id, exc)
+
+        if existing:
+            return  # don't overwrite an email already on the card
+
+        try:
+            await notion.update_record(page_id, {"emails": emails_str})
+            logger.info("Notion Emails backfilled on %s", page_id)
+        except Exception as exc:
+            logger.warning("Notion Emails backfill failed for %s: %s", page_id, exc)
+
     async def _qualify_and_enrich_store(
         self, session_id: str, record: dict[str, Any]
     ) -> None:
@@ -1725,6 +1976,14 @@ class ClientHuntingOrchestrator:
                 if p:
                     existing_set.add(p)
             phones = ", ".join(sorted(existing_set))
+
+        # Recompute primary email from the merged (Facebook + Shopify) set so a
+        # Facebook-page-only email still yields a primary when the store site
+        # itself exposes no address. Store-ranked primary wins when present.
+        if not primary_email:
+            merged = [e.strip() for e in emails.split(",") if e.strip()]
+            if merged:
+                primary_email = merged[0]
 
         # Phase 5 sets "Analyzed" after successful store analysis
         self._db.update_record_status(
@@ -1856,6 +2115,12 @@ class ClientHuntingOrchestrator:
                 # creation, so claim durable keys here (idempotent via
                 # INSERT OR IGNORE PK semantics from Task 3).
                 self._claim_durable_store_keys(record, store_url)
+                # Backfill: an already-confirmed card may have been created
+                # before any email was found — fill its Emails if it has none.
+                await self._ensure_notion_emails(
+                    notion, outbox.get("page_id") if outbox else None,
+                    str(notion_data.get("emails") or ""),
+                )
                 return
 
             page_id: str | None = outbox.get("page_id") if outbox else None
@@ -1872,6 +2137,9 @@ class ClientHuntingOrchestrator:
                     # Resolved ambiguity == successful Notion creation (the page
                     # was found) — claim durable store keys on this success path.
                     self._claim_durable_store_keys(record, store_url)
+                    await self._ensure_notion_emails(
+                        notion, resolved_page_id, str(notion_data.get("emails") or ""),
+                    )
                     return
                 logger.info(
                     "Notion outbox status 'ambiguous' for %s — no page resolved, not reposting",
@@ -1899,6 +2167,10 @@ class ClientHuntingOrchestrator:
                 # Successful sync (page adopted) — claim durable keys.
                 self._claim_durable_store_keys(record, store_url)
                 logger.info("Notion record already exists for %s — skipping", store_url)
+                # Backfill Emails on an existing card that has none.
+                await self._ensure_notion_emails(
+                    notion, page_id, str(notion_data.get("emails") or ""),
+                )
                 return
 
             # POST exactly once (max_retries=0 → single attempt, exactly once).

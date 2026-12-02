@@ -14,7 +14,7 @@ concurrency:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 110
+    # No time limit: run until the entire task (all countries/niches) finishes.
     env:
       NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
       NOTION_CLIENTS_HUNTING_DB: ${{ secrets.NOTION_CLIENTS_HUNTING_DB }}
@@ -76,59 +76,8 @@ jobs:
         id: hunt
         run: |
           set -e
-          python -m client_hunting run --max-runtime 6000
-
-      - name: Dispatch next run if incomplete
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python - <<'PY'
-          import json, os, subprocess
-          from client_hunting.database import ClientHuntingDB
-          from client_hunting.config import DB_PATH
-
-          repo = os.environ['GITHUB_REPOSITORY']
-          ref = os.environ.get('GITHUB_REF_NAME', 'main')
-          workflow = 'client-hunting.yml'
-
-          db = ClientHuntingDB(db_path=str(DB_PATH))
-          try:
-              row = db._conn.execute("SELECT status FROM sessions ORDER BY rowid DESC LIMIT 1").fetchone()
-              incomplete = bool(row and row['status'] != 'completed')
-          finally:
-              db.close()
-
-          if not incomplete:
-              print(json.dumps({'incomplete': False, 'dispatched': False}))
-              raise SystemExit(0)
-
-          # Avoid duplicate queued runs: if another run is queued/in_progress (excluding current), skip.
-          current_run_id = os.environ.get('GITHUB_RUN_ID', '')
-          ps = subprocess.run(
-              ['gh', 'run', 'list', '-R', repo, '--workflow', workflow, '--json', 'databaseId,status', '--limit', '20'],
-              capture_output=True, text=True, check=False,
-          )
-          already_queued = False
-          if ps.returncode == 0 and ps.stdout.strip():
-              try:
-                  runs = json.loads(ps.stdout)
-                  for r in runs:
-                      rid = str(r.get('databaseId', ''))
-                      status = str(r.get('status', ''))
-                      if rid != current_run_id and status in ('queued', 'in_progress', 'waiting', 'pending', 'requested'):
-                          already_queued = True
-                          break
-              except Exception:
-                  pass
-
-          if already_queued:
-              print(json.dumps({'incomplete': True, 'dispatched': False, 'reason': 'existing_active_run'}))
-              raise SystemExit(0)
-
-          subprocess.run(['gh', 'workflow', 'run', workflow, '--repo', repo, '--ref', ref], check=False)
-          print(json.dumps({'incomplete': True, 'dispatched': True}))
-          PY
+          # No time limit: run until everything (all countries/niches) finishes.
+          python -m client_hunting run
 
       - name: Export hash ledger
         if: always()

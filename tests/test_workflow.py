@@ -11,7 +11,7 @@ def test_client_hunting_workflow_contract():
     assert wf.exists(), "workflow file missing"
     data = yaml.safe_load(wf.read_text())
 
-    # manual dispatch only (no cron); next run is self-dispatched near end
+    # manual dispatch only (no cron); no time limit, no self-dispatched chaining
     on = data.get("on") or data.get(True) or {}
     assert "workflow_dispatch" in on
     assert "schedule" not in on
@@ -28,12 +28,15 @@ def test_client_hunting_workflow_contract():
     assert "actions/checkout@v4" in text
     assert "actions/setup-python@v5" in text
     assert "playwright install" in text
-    # state restore/save/hash ledger/self-dispatch
+    # state restore/save/hash ledger
     assert "restore" in text.lower()
     assert "save" in text.lower()
     assert "store_key_hashes" in text
     assert "client_hunting.db" in text
-    assert "dispatches the next" in text.lower() or "gh workflow run" in text or "workflow_dispatch" in text
-    assert "Dispatch next run if incomplete" in text
-    # run command / max runtime
-    assert "client_hunting run --max-runtime 6000" in text
+    # no time limit: no app-level max-runtime, no job timeout, no chained dispatch
+    assert "--max-runtime" not in text
+    assert "max-runtime 6000" not in text
+    assert "timeout-minutes" not in text
+    assert "Dispatch next run if incomplete" not in text
+    # run command, no time limit
+    assert "client_hunting run" in text

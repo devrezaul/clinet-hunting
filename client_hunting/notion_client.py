@@ -489,7 +489,7 @@ class NotionClient:
                 )
                 emails_str = emails_str[:1997] + "..."
             properties["Emails"] = {
-                "rich_text": [{"text": {"content": emails_str}}]
+                "rich_text": [{"type": "text", "text": {"content": emails_str}}]
             }
 
         # fb_page_url -> url
