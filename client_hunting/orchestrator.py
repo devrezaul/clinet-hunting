@@ -1140,6 +1140,92 @@ class ClientHuntingOrchestrator:
                     "--disable-dev-shm-usage",
                 ],
             )
+        async def _dismiss_fb_dialogs(pg: Any) -> None:
+            selectors = [
+                '[aria-label="Close"]',
+                '[aria-label="Decline optional cookies"]',
+                '[aria-label="Allow essential and optional cookies"]',
+                '[aria-label="Allow all cookies"]',
+                'div[role="dialog"] [aria-label="Close"]',
+                'div[role="dialog"] [role="button"][aria-label="Close"]',
+            ]
+            for sel in selectors:
+                try:
+                    loc = pg.locator(sel)
+                    if await loc.count() > 0:
+                        await loc.first.click(timeout=1500)
+                        await pg.wait_for_timeout(800)
+                except Exception:
+                    pass
+            try:
+                await pg.keyboard.press("Escape")
+                await pg.wait_for_timeout(500)
+            except Exception:
+                pass
+            # Some login modals have "Not now" / "Close" text buttons
+            for txt in ["Close", "Not now", "Not Now"]:
+                try:
+                    btn = pg.get_by_role("button", name=txt, exact=True)
+                    if await btn.count() > 0:
+                        await btn.first.click(timeout=1500)
+                        await pg.wait_for_timeout(800)
+                except Exception:
+                    pass
+
+        async def _click_tab(pg: Any, names: list[str]) -> bool:
+            for name in names:
+                try:
+                    # role=tab or role=link or generic clickable text
+                    for role in ("tab", "link", "button"):
+                        loc = pg.get_by_role(role, name=re.compile(name, re.I))
+                        if await loc.count() > 0:
+                            await loc.first.scroll_into_view_if_needed(timeout=2000)
+                            await loc.first.click(timeout=2500)
+                            await pg.wait_for_timeout(1500)
+                            return True
+                except Exception:
+                    pass
+                try:
+                    loc = pg.locator(f'a:has-text("{name}")')
+                    if await loc.count() > 0:
+                        await loc.first.click(timeout=2500)
+                        await pg.wait_for_timeout(1500)
+                        return True
+                except Exception:
+                    pass
+            return False
+
+        def _extract_id_from_text(text: str, html: str = "") -> str:
+            patterns = [
+                r"(\d{10,})\s*Page\s*ID",
+                r"Page\s*ID\s*[:#]?\s*(\d{10,})",
+                r'"pageID"\s*:\s*"(\d{10,})"',
+                r'"page_id"\s*:\s*"(\d{10,})"',
+                r'delegate_page\[\"id\"\]\s*=\s*\"(\d{10,})\"',
+                r'profile_id=(\d{10,})',
+                r'view_all_page_id=(\d{10,})',
+                r'"associated_page_id"\s*:\s*"(\d{10,})"',
+            ]
+            for src in (text or "", html or ""):
+                if not src:
+                    continue
+                for pat in patterns:
+                    m = re.search(pat, src, re.IGNORECASE)
+                    if m:
+                        return m.group(1)
+            return ""
+
+        async def _read_page_text(pg: Any) -> tuple[str, str]:
+            try:
+                text = await pg.evaluate("() => document.body.innerText || ''")
+            except Exception:
+                text = ""
+            try:
+                html = await pg.content()
+            except Exception:
+                html = ""
+            return text or "", html or ""
+
         try:
             context = await browser.new_context(
                 viewport={"width": 1280, "height": 900},
@@ -1155,42 +1241,41 @@ class ClientHuntingOrchestrator:
                 wait_until="domcontentloaded",
                 timeout=30000,
             )
-            await page.wait_for_timeout(3000)
+            await page.wait_for_timeout(2500)
+            await _dismiss_fb_dialogs(page)
 
-            # Close login modal if it appears
-            try:
-                close_btn = await page.query_selector('[aria-label="Close"]')
-                if close_btn:
-                    await close_btn.click()
-                    await page.wait_for_timeout(1000)
-            except Exception:
-                pass
+            # Strategy 1: direct transparency URL - read as-is
+            text, html = await _read_page_text(page)
+            fb_page_id = _extract_id_from_text(text, html)
 
-            # Get full page text
-            text = await page.evaluate("() => document.body.innerText")
-
-            # --- Extract fb_page_id ---
-            id_patterns = [
-                r"(\d{10,})\s*Page\s*ID",
-                r"Page\s*ID\s*[:#]?\s*(\d{10,})",
-                r'"pageID"\s*:\s*"(\d{10,})"',
-                r'"page_id"\s*:\s*"(\d{10,})"',
-                r'delegate_page\[\"id\"\]\s*=\s*\"(\d{10,})\"',
-                r"profile_id=(\d{10,})",
-            ]
-            for pat in id_patterns:
-                id_match = re.search(pat, text, re.IGNORECASE)
-                if id_match:
-                    fb_page_id = id_match.group(1)
-                    break
+            # Strategy 2: user-reported flow: close popup -> About tab -> Page transparency tab
             if not fb_page_id:
                 try:
-                    page_html = await page.content()
-                    for pat in id_patterns:
-                        id_match = re.search(pat, page_html, re.IGNORECASE)
-                        if id_match:
-                            fb_page_id = id_match.group(1)
-                            break
+                    base_url = fb_page_url.rstrip("/")
+                    await page.goto(base_url, wait_until="domcontentloaded", timeout=30000)
+                    await page.wait_for_timeout(2500)
+                    await _dismiss_fb_dialogs(page)
+                    await _click_tab(page, ["About"])
+                    await _dismiss_fb_dialogs(page)
+                    await _click_tab(page, ["Page transparency", "Transparency"])
+                    await page.wait_for_timeout(2000)
+                    await _dismiss_fb_dialogs(page)
+                    text, html = await _read_page_text(page)
+                    fb_page_id = _extract_id_from_text(text, html)
+                except Exception as nav_exc:
+                    logger.debug("FB tab navigation failed for %s: %s", fb_page_url, nav_exc)
+
+            # Strategy 3: go directly to transparency URL again after modal dismiss
+            if not fb_page_id:
+                try:
+                    await page.goto(trans_url, wait_until="domcontentloaded", timeout=30000)
+                    await page.wait_for_timeout(2500)
+                    await _dismiss_fb_dialogs(page)
+                    # try clicking Page transparency if present
+                    await _click_tab(page, ["Page transparency", "Transparency"])
+                    await page.wait_for_timeout(1500)
+                    text, html = await _read_page_text(page)
+                    fb_page_id = _extract_id_from_text(text, html)
                 except Exception:
                     pass
 
@@ -1199,14 +1284,20 @@ class ClientHuntingOrchestrator:
             # (date comes FIRST, then "Creation date" on the next line)
             date_match = re.search(
                 r"(\d{1,2}\s+\w+(?:\s+\d{4})?)\s*\n\s*Creation\s*date",
-                text,
+                text or "",
                 re.IGNORECASE,
             )
             # Fallback: old format "Page created 7 March 2024"
             if not date_match:
                 date_match = re.search(
                     r"Page\s*created[:\s]*(\d{1,2}\s+\w+(?:\s+\d{4})?)",
-                    text,
+                    text or "",
+                    re.IGNORECASE,
+                )
+            if not date_match and html:
+                date_match = re.search(
+                    r"(\d{1,2}\s+\w+(?:\s+\d{4})?)\s*\\n\s*Creation\s*date",
+                    html,
                     re.IGNORECASE,
                 )
             if date_match:
@@ -1231,6 +1322,7 @@ class ClientHuntingOrchestrator:
                     timeout=15000,
                 )
                 await page.wait_for_timeout(2000)
+                await _dismiss_fb_dialogs(page)
                 about_text = await page.evaluate(
                     "() => document.body.innerText"
                 )
