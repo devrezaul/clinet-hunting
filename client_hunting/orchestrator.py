@@ -137,12 +137,19 @@ class ClientHuntingOrchestrator:
     # Lifecycle: start / stop / pause / resume
     # ------------------------------------------------------------------
 
-    async def start(self) -> None:
+    async def start(self, max_runtime_seconds: int | None = None) -> None:
         """Begin a full client hunting session (or resume an unfinished one).
 
         Acquires an exclusive process-level lock (one instance at a time),
         then validates data files, checks Playwright availability, and
         enters the 7-phase pipeline loop.
+
+        Parameters
+        ----------
+        max_runtime_seconds:
+            Optional wall-clock budget. When exceeded, the orchestrator stops
+            before starting the next niche/country, preserves the incomplete
+            session for resume, and skips full-completion cleanup.
         """
         if self._running:
             logger.warning("Orchestrator start() called while already running — ignoring")
@@ -157,13 +164,18 @@ class ClientHuntingOrchestrator:
             return
 
         try:
-            await self._start_locked()
+            await self._start_locked(max_runtime_seconds=max_runtime_seconds)
         finally:
             self._release_lock()
 
-    async def _start_locked(self) -> None:
+    async def _start_locked(self, max_runtime_seconds: int | None = None) -> None:
         """Run validation and the session pipeline while holding the instance lock."""
         logger.info("Client Hunting orchestrator starting...")
+        self._deadline_monotonic: float | None = (
+            time.monotonic() + max_runtime_seconds
+            if max_runtime_seconds is not None
+            else None
+        )
 
         # --- Validate data files ---
         data_errors = validate_data_files()
@@ -256,8 +268,9 @@ class ClientHuntingOrchestrator:
         # --- Pipeline loop ---
         heartbeat_task = asyncio.create_task(self._heartbeat_loop(session_id))
         await mark_running_async("client_hunting")
+        pipeline_completed = False
         try:
-            await self._run_pipeline(
+            pipeline_completed = await self._run_pipeline(
                 session_id, countries,
                 start_country_idx=start_country_idx,
                 start_niche_idx=start_niche_idx,
@@ -287,8 +300,9 @@ class ClientHuntingOrchestrator:
         # --- Summary ---
         summary = self._db.get_session_summary(session_id)
         bd = summary["breakdown"]
+        status_label = "Session Complete" if pipeline_completed else "Session Incomplete"
         await self._notifier.send_message(
-            f"\U0001F4CA Session Complete\n"
+            f"\U0001F4CA {status_label}\n"
             f"\U0001F4CB {session_id}\n"
             f"\U0001F30D Countries: {summary['countries_completed']}/{summary['countries_total']}\n"
             f"\U0001F4DA Niches: {summary['niches_completed']}/{summary['niches_total']}\n"
@@ -300,10 +314,11 @@ class ClientHuntingOrchestrator:
             f"   \u23ED Skip: {bd.get('Skip', 0)}"
         )
 
-        # --- Pipeline completed successfully — clean ephemeral session data ---
-        self._db.cleanup_completed_session()
-        # Clear the log file for a fresh start next run
-        open(CLIENT_HUNTING_LOG_PATH, "w").close()
+        # Full-completion cleanup ONLY when the pipeline actually finished.
+        if pipeline_completed:
+            self._db.cleanup_completed_session()
+            # Clear the log file for a fresh start next run
+            open(CLIENT_HUNTING_LOG_PATH, "w").close()
 
         # --- Schedule weekly ---
         self._schedule_weekly()
@@ -402,25 +417,34 @@ class ClientHuntingOrchestrator:
     # Pipeline
     # ------------------------------------------------------------------
 
+    def _deadline_reached(self) -> bool:
+        deadline = getattr(self, "_deadline_monotonic", None)
+        return deadline is not None and time.monotonic() >= deadline
+
     async def _run_pipeline(
         self, session_id: str, countries: list[dict],
         start_country_idx: int = 0, start_niche_idx: int = 0,
-    ) -> None:
+    ) -> bool:
         """Execute the 7-phase pipeline for all countries and all niches.
 
         Iterates over *countries* in the outer loop and *niches* in the inner
         loop.  Sends a Telegram notification after each country completes,
         and a final overview when all countries + niches are done.
+
+        Returns ``True`` only when the pipeline completed fully.
         """
         niches = load_niches()
         if not niches:
             logger.warning("No niches to process")
-            return
+            return True
 
         for c_idx, country_data in enumerate(countries):
             if self._stop_event.is_set():
                 logger.info("Pipeline: stop event received — breaking")
-                break
+                return False
+            if self._deadline_reached():
+                logger.info("Pipeline: runtime deadline reached before country %d — stopping early", c_idx + 1)
+                return False
 
             # Skip countries before the start index (resume support)
             if c_idx < start_country_idx:
@@ -445,7 +469,13 @@ class ClientHuntingOrchestrator:
             for idx, niche in enumerate(niches):
                 if self._stop_event.is_set():
                     logger.info("Pipeline: stop event received — breaking")
-                    break
+                    return False
+                if self._deadline_reached():
+                    logger.info(
+                        "Pipeline: runtime deadline reached before niche %s (%d/%d) — stopping early",
+                        niche, idx + 1, len(niches),
+                    )
+                    return False
 
                 # Skip niches before the start index (resume support)
                 if idx < niche_start:
@@ -522,6 +552,7 @@ class ClientHuntingOrchestrator:
         # Mark session complete
         self._db.update_session(session_id, status="completed")
         logger.info("Pipeline complete for session %s", session_id)
+        return True
 
     async def _run_niche_pipeline(
         self, session_id: str, niche: str, country: str
