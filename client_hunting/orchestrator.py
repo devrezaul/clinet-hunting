@@ -1089,6 +1089,15 @@ class ClientHuntingOrchestrator:
         if not fb_page_url:
             return ""
 
+        # Fast fallback: numeric Facebook profile/page URLs already contain the ID.
+        url_path_id = ""
+        try:
+            m_url = re.search(r"facebook\.com/(?:profile\.php\?id=)?(\d{10,})", fb_page_url)
+            if m_url:
+                url_path_id = m_url.group(1)
+        except Exception:
+            pass
+
         trans_url = fb_page_url.rstrip("/") + "?sk=about_profile_transparency"
 
         # Suppress TargetClosedError during Phase 4 (same as scraper)
@@ -1161,11 +1170,29 @@ class ClientHuntingOrchestrator:
             text = await page.evaluate("() => document.body.innerText")
 
             # --- Extract fb_page_id ---
-            id_match = re.search(
-                r"(\d{10,})\s*Page\s*ID", text, re.IGNORECASE,
-            )
-            if id_match:
-                fb_page_id = id_match.group(1)
+            id_patterns = [
+                r"(\d{10,})\s*Page\s*ID",
+                r"Page\s*ID\s*[:#]?\s*(\d{10,})",
+                r'"pageID"\s*:\s*"(\d{10,})"',
+                r'"page_id"\s*:\s*"(\d{10,})"',
+                r'delegate_page\[\"id\"\]\s*=\s*\"(\d{10,})\"',
+                r"profile_id=(\d{10,})",
+            ]
+            for pat in id_patterns:
+                id_match = re.search(pat, text, re.IGNORECASE)
+                if id_match:
+                    fb_page_id = id_match.group(1)
+                    break
+            if not fb_page_id:
+                try:
+                    page_html = await page.content()
+                    for pat in id_patterns:
+                        id_match = re.search(pat, page_html, re.IGNORECASE)
+                        if id_match:
+                            fb_page_id = id_match.group(1)
+                            break
+                except Exception:
+                    pass
 
             # --- Extract fb_page_creation_date ---
             # Facebook currently shows: "7 March 2024\nCreation date"
@@ -1295,16 +1322,45 @@ class ClientHuntingOrchestrator:
             )
             return "New"
         elif not fb_page_id:
+            if url_path_id:
+                fb_page_id = url_path_id
+                extra["fb_page_id"] = fb_page_id
+                if not fb_ad_library_link:
+                    fb_ad_library_link = (
+                        "https://www.facebook.com/ads/library/"
+                        f"?ad_type=all&country=ALL"
+                        f"&source=page-transparency-widget"
+                        f"&view_all_page_id={fb_page_id}"
+                    )
+                    extra["fb_ad_library_link"] = fb_ad_library_link
+                logger.info(
+                    "FB enrichment: using page_id from URL for %s -> %s",
+                    fb_page_url, fb_page_id,
+                )
+                self._db.update_record_status(
+                    session_id,
+                    record["store_root_url"],
+                    status="fb_checked",
+                    **{k: v for k, v in extra.items() if v is not None},
+                )
+                logger.info(
+                    "FB enrichment: %s → page_id=%s created=%s",
+                    fb_page_url,
+                    fb_page_id,
+                    fb_page_creation_date or "?",
+                )
+                return "fb_checked"
+            unavailable = any(x in (text or "").lower() for x in ["content isn't available", "this page isn't available", "page not found", "you must log in"])
+            reason = "No fb_page_id found — page not available" if unavailable else "No fb_page_id found — enrichment could not parse page"
             logger.warning(
-                "FB enrichment: no page_id found for %s "
-                "— page not available, skipping",
-                fb_page_url,
+                "FB enrichment: no page_id found for %s — %s",
+                fb_page_url, "page not available, skipping" if unavailable else "could not parse page_id, skipping",
             )
             self._db.update_record_status(
                 session_id,
                 record["store_root_url"],
                 status="Skip",
-                error_log="No fb_page_id found — page not available",
+                error_log=reason,
             )
             return "Skip"
         else:
