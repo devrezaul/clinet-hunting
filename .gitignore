@@ -21,3 +21,4 @@ venv/
 
 # State runtime
 data/databases/
+data/client_hunting/orchestrator.lock
