@@ -31,6 +31,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: true
+          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -44,15 +45,19 @@ jobs:
           pip install -r requirements.txt
           python -m playwright install --with-deps chromium
 
-      - name: Restore state
+      - name: Restore external state (optional)
         env:
           STATE_REPO: ${{ secrets.STATE_REPO }}
           STATE_REPO_TOKEN: ${{ secrets.STATE_REPO_TOKEN }}
         run: |
           python - <<'PY'
+          import os
           from client_hunting.config import DB_PATH
           from client_hunting import state_sync
-          state_sync.restore_state(str(DB_PATH))
+          if os.getenv('STATE_REPO'):
+              state_sync.restore_state(str(DB_PATH))
+          else:
+              print('STATE_REPO not set; using same-repo state files')
           PY
 
       - name: Load hash ledger
@@ -90,26 +95,35 @@ jobs:
               db.close()
           PY
 
-      - name: Save state
+      - name: Save external state (optional)
         if: always()
         env:
           STATE_REPO: ${{ secrets.STATE_REPO }}
           STATE_REPO_TOKEN: ${{ secrets.STATE_REPO_TOKEN }}
         run: |
           python - <<'PY'
+          import os
           from client_hunting.config import DB_PATH
           from client_hunting import state_sync
-          state_sync.save_state(str(DB_PATH))
+          if os.getenv('STATE_REPO'):
+              state_sync.save_state(str(DB_PATH))
+          else:
+              print('STATE_REPO not set; skipping external state save')
           PY
 
-      - name: Commit hash ledger
+      - name: Commit runtime state
         if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add state/store_key_hashes.txt || true
-          git diff --cached --quiet || git commit -m "chore: update store key hash ledger [skip ci]"
-          git push || true
+          git add -f state/store_key_hashes.txt data/databases/client_hunting.db || true
+          if git diff --cached --quiet; then
+            echo "No state changes to commit"
+            exit 0
+          fi
+          git commit -m "chore: update client hunting runtime state [skip ci]"
+          git pull --rebase origin "${GITHUB_REF_NAME:-main}" || true
+          git push origin "HEAD:${GITHUB_REF_NAME:-main}"
 
       - name: Self-dispatch when incomplete
         if: always()

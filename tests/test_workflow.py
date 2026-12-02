@@ -33,6 +33,7 @@ def test_client_hunting_workflow_contract():
     assert "restore" in text.lower()
     assert "save" in text.lower()
     assert "store_key_hashes" in text
+    assert "client_hunting.db" in text
     assert "workflow_dispatch" in text or "gh workflow run" in text
     # run command / max runtime
     assert "client_hunting" in text

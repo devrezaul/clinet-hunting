@@ -35,18 +35,21 @@ pytest -q
 
 ## GitHub Secrets
 
-Configure these repository secrets:
+Required repository secrets:
 
 - `NOTION_TOKEN`
 - `NOTION_CLIENTS_HUNTING_DB`
 - `TELEGRAM_BOT_TOKEN`
 - `TELEGRAM_CHAT_ID`
-- `STATE_REPO` (private state repo, e.g. `owner/repo`)
+
+Optional (only for external/private-state-repo mode; not needed when using this private repo for state):
+
+- `STATE_REPO` (e.g. `owner/repo`)
 - `STATE_REPO_TOKEN` (token with push access to the state repo)
 
 ## State and dedupe
 
-- Runtime SQLite DB: `data/databases/client_hunting.db` (synced via private state repo)
+- Runtime SQLite DB: `data/databases/client_hunting.db` (committed back to this private repo by Actions)
 - Durable hash ledger: `state/store_key_hashes.txt`
 - Store keys tracked: `store_domain`, `fb_page_id`, `primary_email`
 - Notion outbox statuses: `pending` / `confirmed` / `ambiguous` / `removed`
@@ -55,6 +58,7 @@ Configure these repository secrets:
 ## Workflow behavior
 
 `.github/workflows/client-hunting.yml` runs every 2 hours (`0 */2 * * *`) and on `workflow_dispatch`.
-It uses a concurrency lock, installs Playwright Chromium, restores state, loads the hash ledger,
-runs `python -m client_hunting run --max-runtime 6000`, exports/saves state, commits the hash ledger,
-and self-dispatches when the latest session is incomplete.
+It uses a concurrency lock, installs Playwright Chromium, loads the hash ledger, runs
+`python -m client_hunting run --max-runtime 6000`, exports the hash ledger, commits runtime state
+(DB + hash ledger) back to `main` with `[skip ci]`, and self-dispatches when the latest session is incomplete.
+No personal PAT is required for same-repo state; the workflow uses the built-in `GITHUB_TOKEN` with `contents: write`.

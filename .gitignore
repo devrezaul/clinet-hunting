@@ -1,10 +1,11 @@
 # Environment
 .env
 
-# Databases
+# Databases (keep runtime DB tracked for GitHub Actions same-repo state)
 *.db
 *.sqlite
 *.sqlite3
+!data/databases/client_hunting.db
 
 # Logs
 logs/*
@@ -20,5 +21,4 @@ __pycache__/
 venv/
 
 # State runtime
-data/databases/
 data/client_hunting/orchestrator.lock
