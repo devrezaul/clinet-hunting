@@ -121,11 +121,23 @@ _SKIP_EMAIL_DOMAINS = {
 # hit 404s / rate limits on stores that customise their slugs.
 _EMAIL_PAGES: tuple[str, ...] = (
     "/",  # Homepage (contains full HTML including footer)
+    # High-value contact/about pages (many stores only expose email here)
+    "/pages/contact",
+    "/pages/contact-us",
+    "/contact",
+    "/contact-us",
+    "/pages/about",
+    "/pages/about-us",
+    "/about",
+    "/about-us",
+    "/pages/support",
+    "/pages/faq",
     # Shopify auto-generated policy pages (highest value)
     "/policies/privacy-policy",
     "/policies/terms-of-service",
     "/policies/refund-policy",
     "/policies/shipping-policy",
+    "/policies/contact-information",
     # Common policy page paths
     "/pages/privacy-policy",
     "/pages/terms-of-service",
@@ -155,6 +167,20 @@ _EMAIL_PAGES: tuple[str, ...] = (
     "/impressum",
     "/legal",
     "/legal-notice",
+)
+
+# Always probe these high-value paths in addition to discovered pages.
+# Bounded and deduped to avoid request explosion.
+_ALWAYS_PROBE_PATHS: tuple[str, ...] = (
+    "/pages/contact",
+    "/pages/contact-us",
+    "/contact",
+    "/contact-us",
+    "/pages/about",
+    "/pages/about-us",
+    "/about",
+    "/pages/support",
+    "/policies/contact-information",
 )
 
 # Maximum number of dynamically-discovered pages to scan for emails, keeping
@@ -421,12 +447,22 @@ class StoreAnalyzer:
                     }:
                         page_urls.append(pu)
 
+                # Always probe common high-value contact/about paths. Many stores
+                # expose email only there and discovery can miss them.
+                for p in _ALWAYS_PROBE_PATHS:
+                    pu = base + p
+                    if pu.rstrip("/") not in {u.rstrip("/") for u in page_urls}:
+                        page_urls.append(pu)
+
                 # Static list is the last resort — only used when discovery
                 # found nothing (e.g. JS-only menus).
                 if not discovered:
                     for p in _EMAIL_PAGES:
                         if p != "/" and base + p not in page_urls:
                             page_urls.append(base + p)
+
+                # Keep scan bounded.
+                page_urls = page_urls[: max(1, 1 + _MAX_DISCOVERED_PAGES + len(_ALWAYS_PROBE_PATHS))]
 
                 # ── Pass 1: httpx (fast, parallel-friendly) ──
                 semaphore = asyncio.Semaphore(3)
@@ -467,9 +503,23 @@ class StoreAnalyzer:
                     except Exception:
                         playwright_fallback_urls.append(page_url)
 
-                # ── Pass 2: Playwright (only for URLs httpx failed on) ──
-                if playwright_fallback_urls and not _stopped():
-                    pw_results = await self._fetch_all_with_playwright(playwright_fallback_urls)
+                # ── Pass 2: Playwright ──
+                # httpx-only failure/blocking was insufficient: many Shopify stores
+                # render footers/contact info with JS. If httpx pages didn't yield
+                # any email, force a browser pass on homepage + contact/policy
+                # pages even when httpx returned HTTP 200.
+                forced_playwright_urls: list[str] = []
+                if not all_emails:
+                    candidates = [base] + [
+                        pu for pu in page_urls[1:]
+                        if any(k in pu.lower() for k in ("contact", "about", "support", "policies", "privacy", "terms"))
+                    ]
+                    forced_playwright_urls = list(dict.fromkeys(candidates))[:8]
+                pw_targets = list(dict.fromkeys(playwright_fallback_urls + forced_playwright_urls))
+
+                pw_used = bool(pw_targets) and not _stopped()
+                if pw_targets and not _stopped():
+                    pw_results = await self._fetch_all_with_playwright(pw_targets)
                     for html_content, visible_text in pw_results:
                         if _stopped():
                             break
@@ -481,6 +531,10 @@ class StoreAnalyzer:
                                 all_emails.update(found_emails)
                                 all_phones.update(found_phones)
                             if visible_text:
+                                # Playwright can render emails as text; scan it too.
+                                tmp_emails: set[str] = set()
+                                StoreAnalyzer._collect_standard_emails(visible_text, tmp_emails)
+                                all_emails.update(tmp_emails)
                                 all_phones.update(
                                     await self._phones_cpu(visible_text)
                                 )
@@ -501,6 +555,13 @@ class StoreAnalyzer:
                 ranked = rank_emails(deduped_emails, url)
                 result["primary_email"] = ranked["primary_email"]
                 result["all_emails_ranked"] = ranked["all_emails_ranked"]
+                result["diagnostics"] = {
+                    "pages_scanned": len(httpx_results),
+                    "playwright_used": pw_used,
+                    "playwright_fallback_urls": len(playwright_fallback_urls),
+                    "forced_playwright": len(forced_playwright_urls),
+                    "emails_found": len(deduped_emails),
+                }
 
         except Exception as exc:
             logger.debug("Store analysis failed for %s: %s", url, exc)
@@ -889,6 +950,35 @@ class StoreAnalyzer:
                     valid_emails.add(email_info.normalized)
             except (EmailNotValidError, Exception):
                 continue
+
+        # ── 1.25 DOM/contact attributes ──
+        # Some Shopify/JS stores keep contact email in attributes rather than
+        # visible text or mailto href. Keep bounded and validate.
+        for el in soup.select('[data-email], [data-mailto], [data-contact-email], [content], a[aria-label]'):
+            candidates: list[str] = []
+            for attr in ("data-email", "data-mailto", "data-contact-email"):
+                val = el.get(attr, "")
+                if val:
+                    candidates.append(str(val))
+            if el.name == "meta" and el.get("content"):
+                candidates.append(str(el.get("content", "")))
+            if el.name == "a" and el.get("aria-label"):
+                candidates.append(str(el.get("aria-label", "")))
+            href = el.get("href", "")
+            if href and "mailto:" in href.lower():
+                candidates.append(href)
+            for cand in candidates:
+                raw = cand
+                if "mailto:" in raw.lower():
+                    raw = raw.lower().split("mailto:", 1)[1].split("?")[0]
+                raw = urllib.parse.unquote(raw).strip().strip('<>"\'`').strip()
+                if "@" not in raw:
+                    continue
+                try:
+                    email_info = validate_email(raw, check_deliverability=False)
+                    valid_emails.add(email_info.normalized)
+                except (EmailNotValidError, Exception):
+                    continue
 
         # ── 1.5 JSON-LD structured data ──
         for script in soup.select('script[type="application/ld+json"]'):

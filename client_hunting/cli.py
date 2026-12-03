@@ -65,9 +65,20 @@ async def _cmd_run(*, max_runtime_seconds: int | None = None) -> int:
     return 0
 
 
+def _configure_logging() -> None:
+    import logging
+    level = os.getenv("LOG_LEVEL", "INFO").upper()
+    logging.basicConfig(
+        level=getattr(logging, level, logging.INFO),
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        force=True,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    _configure_logging()
 
     if args.command == "validate":
         return _cmd_validate()

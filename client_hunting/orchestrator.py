@@ -991,6 +991,20 @@ class ClientHuntingOrchestrator:
                 session_id, niche, status="Analyzed",
             )
 
+            # Requirement: leads without email have no value. Only sync records
+            # with collected Facebook + store email; leave no-email records
+            # out of Notion until exhaustive email collection succeeds.
+            before_email_filter = len(analyzed_records)
+            analyzed_records = [
+                r for r in analyzed_records
+                if (str(r.get("emails") or "").strip() or str(r.get("primary_email") or "").strip())
+            ]
+            if len(analyzed_records) != before_email_filter:
+                logger.info(
+                    "Skipping %d no-email records for Notion niche=%s",
+                    before_email_filter - len(analyzed_records), niche,
+                )
+
             # Resume: skip records already synced (checkpoint consulted) so a
             # mid-phase crash doesn't create duplicate Notion pages.
             skip_urls = set(
@@ -2002,6 +2016,20 @@ class ClientHuntingOrchestrator:
                     existing_set.add(p)
             phones = ", ".join(sorted(existing_set))
 
+        # A lead without email has no value. Before finalizing, run one
+        # exhaustive rescan when neither store nor Facebook yielded email.
+        if not emails.strip():
+            recovered = await self._recover_store_emails(store_root_url)
+            if recovered:
+                emails = recovered
+                # Re-merge Facebook email if present.
+                if fb_page_emails:
+                    existing_set = {e.strip() for e in emails.split(",") if e.strip()}
+                    for e in fb_page_emails.split(","):
+                        if e.strip():
+                            existing_set.add(e.strip())
+                    emails = ", ".join(sorted(existing_set))
+
         # Recompute primary email from the merged (Facebook + Shopify) set so a
         # Facebook-page-only email still yields a primary when the store site
         # itself exposes no address. Store-ranked primary wins when present.
@@ -2087,6 +2115,19 @@ class ClientHuntingOrchestrator:
             f"{record.get('store_root_url', '')} | {country_full_name}"
         )
 
+        # A lead without email has no value. Never create/empty-sync a Notion
+        # card; Phase 5 must first collect Facebook + store emails. SQLite is
+        # authoritative; Notion is a projection.
+        emails_str = str(record.get("emails") or "").strip()
+        if not emails_str:
+            emails_str = str(record.get("primary_email") or "").strip()
+        if not emails_str:
+            logger.warning(
+                "Skipping Notion sync for %s: no email after exhaustive collection",
+                store_url,
+            )
+            return
+
         notion_data: dict[str, Any] = {
             "lead_title": title,
             "status_select": "New Leads",
@@ -2098,8 +2139,8 @@ class ClientHuntingOrchestrator:
                 if record.get("id")
                 else record.get("niche", "")
             ),
-            "emails": record.get("emails", ""),
-            "primary_email": record.get("primary_email", ""),
+            "emails": emails_str or record.get("emails", ""),
+            "primary_email": record.get("primary_email", "") or emails_str,
             "fb_page_url": record.get("fb_page_url", ""),
             "total_products": record.get("total_products", 0),
             "fb_ad_library_link": record.get("fb_ad_library_link", ""),

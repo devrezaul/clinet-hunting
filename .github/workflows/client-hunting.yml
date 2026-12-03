@@ -130,7 +130,9 @@ jobs:
           git push origin "HEAD:${GITHUB_REF_NAME:-main}"
 
       - name: Dispatch next run if incomplete
-        if: always()
+        # Never respawn on manual cancellation. Only dispatch after a safe
+        # checkpoint (successful run or app-level timeout), never after cancelled.
+        if: ${{ always() && !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

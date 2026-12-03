@@ -61,7 +61,10 @@ def _make_analyzed_record(db: ClientHuntingDB, store_url: str = "https://example
     record.setdefault("store_root_url", store_url)
     record.setdefault("country", "US")
     record.setdefault("niche", "fashion")
-    record.setdefault("emails", "")
+    # Notion sync now requires a collected email; these tests target sync
+    # mechanics, so provide a valid email unless explicitly testing no-email.
+    if not (record.get("emails") or "").strip():
+        record["emails"] = "sales@example.com"
     record.setdefault("fb_page_url", "https://www.facebook.com/teststore")
     record.setdefault("total_products", 0)
     return record

@@ -593,6 +593,22 @@ class ClientHuntingDB:
             if global_existing:
                 if global_existing["session_id"] == session_id:
                     # Same session — update existing record (may be different niche)
+                    # Never wipe previously discovered contact email by re-storing
+                    # raw scraper data that has no emails. Scraper re-discovery in
+                    # overlapping niches must not destroy richer Phase 4/5 data.
+                    incoming_emails = fields.get("emails")
+                    if incoming_emails is None or (isinstance(incoming_emails, str) and incoming_emails.strip() == ""):
+                        try:
+                            existing_emails = self._conn.execute(
+                                "SELECT emails FROM records WHERE id = ?",
+                                (global_existing["id"],),
+                            ).fetchone()["emails"]
+                        except Exception:
+                            existing_emails = None
+                        if existing_emails is not None and str(existing_emails).strip() != "":
+                            fields["emails"] = existing_emails
+                        else:
+                            fields["emails"] = incoming_emails
                     fields["updated_at"] = datetime.now(timezone.utc).isoformat()
                     sets = ", ".join(f"{k} = ?" for k in fields)
                     vals = list(fields.values()) + [global_existing["id"]]
