@@ -312,7 +312,7 @@ def _yesterday_iso() -> str:
 
 
 @pytest.mark.asyncio
-async def test_today_backfill_only_today_new_leads(db, monkeypatch):
+async def test_backfill_updates_all_new_leads_empty_emails_but_only_removes_today_no_email(db, monkeypatch):
     fake = _FakeNotionClient()
     fake.delete_record = AsyncMock(return_value=True)
     _wire(monkeypatch, fake)
@@ -341,17 +341,12 @@ async def test_today_backfill_only_today_new_leads(db, monkeypatch):
 
     await orch.backfill_notion_emails(notion=fake)
 
-    # only today's New Leads empty card is updated...
-    assert fake.update_record.await_count == 1
-    args, kwargs = fake.update_record.await_args
-    assert args[0] == "today-empty"
-    payload = args[1] if len(args) > 1 else kwargs
-    assert payload.get("emails") == "sales@example.com"
-    # ...and old / filled / non-New-Leads cards are NOT touched (no update, no delete)
-    touched = {c.args[0] for c in fake.update_record.await_args_list} | {c.args[0] for c in fake.delete_record.await_args_list}
-    assert "yesterday-empty" not in touched
+    updated_ids = {c.args[0] for c in fake.update_record.await_args_list}
+    assert updated_ids == {"today-empty", "yesterday-empty"}
+    touched = updated_ids | {c.args[0] for c in fake.delete_record.await_args_list}
     assert "today-has-email" not in touched
     assert "today-not-new-leads" not in touched
+    assert fake.delete_record.await_count == 0
 
 
 @pytest.mark.asyncio

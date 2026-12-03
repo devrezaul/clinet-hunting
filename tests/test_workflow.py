@@ -33,10 +33,9 @@ def test_client_hunting_workflow_contract():
     assert "save" in text.lower()
     assert "store_key_hashes" in text
     assert "client_hunting.db" in text
-    # no time limit: no app-level max-runtime, no job timeout, no chained dispatch
-    assert "--max-runtime" not in text
-    assert "max-runtime 6000" not in text
-    assert "timeout-minutes" not in text
-    assert "Dispatch next run if incomplete" not in text
-    # run command, no time limit
-    assert "client_hunting run" in text
+    # GitHub-hosted runners hard-limit jobs at 6h. Use a safe app budget and
+    # auto-dispatch next run if the session is still incomplete.
+    assert "--max-runtime 19800" in text
+    assert "timeout-minutes: 350" in text
+    assert "Dispatch next run if incomplete" in text
+    assert "client_hunting run --max-runtime 19800" in text

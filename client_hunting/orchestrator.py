@@ -1742,13 +1742,12 @@ class ClientHuntingOrchestrator:
         return ", ".join(sorted(merged))
 
     async def backfill_notion_emails(self, notion: Any = None) -> int:
-        """Backfill email for TODAY'S NEW ``New Leads`` cards only.
+        """Backfill missing ``Emails`` on Notion ``New Leads`` cards.
 
         Scope (nothing else is touched):
 
         * ``Status == "New Leads"``
         * non-archived
-        * Notion ``created_time`` is **today** (configured ``TIMEZONE``)
         * not marked ``notion_outbox`` ``removed``
         * ``Emails`` rich-text is currently empty
 
@@ -1758,10 +1757,12 @@ class ClientHuntingOrchestrator:
         ``update_record``; never overwrites existing email; never
         re-creates a page.
 
-        **Without email we don't need a card:** a today-only ``New Leads``
+        **Without email we don't need a card:** a *today-only* ``New Leads``
         card that still has no email after rescan is archived
         (``NotionClient.delete_record``) and, when SQLite knows it, marked
-        ``notion_outbox removed`` so it is never re-added.
+        ``notion_outbox removed`` so it is never re-added. Old no-email
+        cards are not deleted automatically (safer); they are left for
+        manual review / next rescan.
 
         Returns the number of cards updated with email.
         """
@@ -1789,10 +1790,7 @@ class ClientHuntingOrchestrator:
                     continue
                 if page.get("archived"):
                     continue
-                # ONLY today's newly added cards on New Leads
                 if self._notion_status_name(page) != "New Leads":
-                    continue
-                if not self._is_new_today(page):
                     continue
                 page_id = page.get("id")
                 props = page.get("properties", {}) or {}
@@ -1815,11 +1813,38 @@ class ClientHuntingOrchestrator:
                     emails_str = await self._recover_store_emails(store_url)
 
                 if emails_str:
+                    # Persist recovered email to SQLite when record exists but has none
+                    record_id = self._record_id_for_store_url(store_url)
+                    if record_id is not None:
+                        try:
+                            row = self._db._conn.execute(
+                                "SELECT session_id, emails, primary_email FROM records WHERE id = ? LIMIT 1",
+                                (record_id,),
+                            ).fetchone()
+                            existing_db = (row["emails"] or "").strip() if row and row["emails"] else ""
+                            existing_primary = (row["primary_email"] or "").strip() if row and row["primary_email"] else ""
+                            if not existing_db and row:
+                                merged = {e.strip() for e in emails_str.split(",") if e.strip()}
+                                if existing_primary:
+                                    merged.add(existing_primary)
+                                final_emails = ", ".join(sorted(merged))
+                                final_primary = existing_primary or (sorted(merged)[0] if merged else "")
+                                self._db.update_record_status(
+                                    row["session_id"],
+                                    canonical_store_url(store_url),
+                                    emails=final_emails,
+                                    primary_email=final_primary,
+                                )
+                        except Exception as exc:
+                            logger.debug("Could not persist recovered email for %s: %s", store_url, exc)
                     await self._ensure_notion_emails(notion, page_id, emails_str)
                     updated += 1
                     continue
 
-                # Without email we don't need a card — remove this TODAY-only card.
+                # Without email we don't need a card — remove TODAY-only cards.
+                # Keep old cards untouched to avoid destructive cleanup.
+                if not self._is_new_today(page):
+                    continue
                 delete_record = getattr(notion, "delete_record", None)
                 if page_id and delete_record is not None:
                     try:
