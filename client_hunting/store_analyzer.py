@@ -82,13 +82,26 @@ _MAX_SCAN_CHARS = 2_000_000
 # extraction — it can never freeze the event loop / Telegram polling.
 _PAGE_CPU_TIMEOUT_S = 20.0
 
-# Low-quality local-parts to skip
-_LOW_QUALITY_LOCALPARTS = {
-    "noreply", "no-reply", "donotreply", "do-not-reply", "info", "hello",
-    "support", "admin", "webmaster", "mailer-daemon", "gdpr", "privacy",
-    "unsubscribe", "service", "help", "team", "office", "enquiries", "inquiries",
+# Hard-skip local-parts: never useful as lead contact emails.
+_HARD_SKIP_LOCALPARTS = {
+    "noreply", "no-reply", "donotreply", "do-not-reply",
+    "mailer-daemon", "postmaster",
     "test", "example", "user", "username", "your", "yourname", "name",
+    "null", "none",
 }
+
+# Generic business local-parts: collectable (many real stores only publish
+# info@/support@), but de-prioritized in ranking behind named/same-domain
+# personal-looking addresses.
+_GENERIC_BUSINESS_LOCALPARTS = {
+    "info", "hello", "support", "admin", "webmaster", "gdpr", "privacy",
+    "unsubscribe", "service", "help", "team", "office", "enquiries", "inquiries",
+    "contact", "sales", "customerservice", "customer-service", "care",
+    "store", "shop", "orders", "order", "returns", "refund", "billing",
+}
+
+# Backwards-compatible alias used by older code/tests.
+_LOW_QUALITY_LOCALPARTS = _HARD_SKIP_LOCALPARTS
 
 # Domains to always skip
 _SKIP_EMAIL_DOMAINS = {
@@ -304,9 +317,17 @@ def rank_emails(emails: list[str], domain: str) -> dict[str, Any]:
         else:
             other.append(e)
 
-    gmail.sort(key=str.lower)
-    same_domain.sort(key=str.lower)
-    other.sort(key=str.lower)
+    def _is_generic(local: str) -> bool:
+        return local.lower() in _GENERIC_BUSINESS_LOCALPARTS
+
+    def _sort_bucket(bucket: list[str]) -> list[str]:
+        # Prefer non-generic addresses (named/person-like) over generic business
+        # addresses, while keeping both.
+        return sorted(bucket, key=lambda e: (_is_generic(e.split("@")[0]), e.lower()))
+
+    gmail = _sort_bucket(gmail)
+    same_domain = _sort_bucket(same_domain)
+    other = _sort_bucket(other)
 
     all_ranked = gmail + same_domain + other
 
@@ -949,7 +970,7 @@ class StoreAnalyzer:
             local = raw_email.split("@")[0].lower()
             domain = raw_email.split("@")[1].lower()
 
-            if local in _LOW_QUALITY_LOCALPARTS:
+            if local in _HARD_SKIP_LOCALPARTS:
                 continue
             if domain in _SKIP_EMAIL_DOMAINS:
                 continue

@@ -1571,14 +1571,14 @@ class ClientHuntingOrchestrator:
         Uses regex + ``email-validator`` for validation.
         Returns a set of validated, normalised emails.
         """
-        from client_hunting.store_analyzer import _EMAIL_RE, _LOW_QUALITY_LOCALPARTS, _SKIP_EMAIL_DOMAINS
+        from client_hunting.store_analyzer import _EMAIL_RE, _HARD_SKIP_LOCALPARTS, _SKIP_EMAIL_DOMAINS
 
         found: set[str] = set()
         for match in _EMAIL_RE.finditer(text):
             raw_email = match.group(0)
             local = raw_email.split("@")[0].lower()
             domain = raw_email.split("@")[1].lower()
-            if local in _LOW_QUALITY_LOCALPARTS:
+            if local in _HARD_SKIP_LOCALPARTS:
                 continue
             if domain in _SKIP_EMAIL_DOMAINS:
                 continue
