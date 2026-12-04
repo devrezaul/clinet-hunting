@@ -34,6 +34,7 @@ async def test_deadline_stops_before_next_niche_and_preserves_session(tmp_path, 
     orch = ClientHuntingOrchestrator(notifier=_DummyNotifier(), db=db)
 
     # Minimal data: 1 country, 3 niches
+    monkeypatch.setattr("client_hunting.orchestrator.load_niche_groups", lambda: [{"id":"g1","name":"G1","niches":["n1","n2","n3"]}])
     monkeypatch.setattr("client_hunting.orchestrator.load_niches", lambda: ["n1", "n2", "n3"])
     monkeypatch.setattr("client_hunting.orchestrator.load_countries", lambda: [{"code": "US", "name": "United States"}])
     monkeypatch.setattr("client_hunting.orchestrator.validate_data_files", lambda: [])
@@ -76,6 +77,7 @@ async def test_full_completion_runs_cleanup(tmp_path, monkeypatch):
     db = ClientHuntingDB(db_path=str(tmp_path / "t.db"))
     orch = ClientHuntingOrchestrator(notifier=_DummyNotifier(), db=db)
 
+    monkeypatch.setattr("client_hunting.orchestrator.load_niche_groups", lambda: [{"id":"g1","name":"G1","niches":["n1"]}])
     monkeypatch.setattr("client_hunting.orchestrator.load_niches", lambda: ["n1"])
     monkeypatch.setattr("client_hunting.orchestrator.load_countries", lambda: [{"code": "US", "name": "United States"}])
     monkeypatch.setattr("client_hunting.orchestrator.validate_data_files", lambda: [])
@@ -104,4 +106,37 @@ async def test_full_completion_runs_cleanup(tmp_path, monkeypatch):
 
     assert cleanup_called["count"] == 1
     assert cleanup_called["status_at_cleanup"] == "completed"
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_group_boundary_returns_reason(tmp_path, monkeypatch):
+    db = ClientHuntingDB(db_path=str(tmp_path / "t.db"))
+    orch = ClientHuntingOrchestrator(notifier=_DummyNotifier(), db=db)
+
+    monkeypatch.setattr("client_hunting.orchestrator.load_niche_groups", lambda: [
+        {"id": "g1", "name": "G1", "niches": ["n1"]},
+        {"id": "g2", "name": "G2", "niches": ["n2"]},
+    ])
+    monkeypatch.setattr("client_hunting.orchestrator.load_niches", lambda: ["n1", "n2"])
+    monkeypatch.setattr("client_hunting.orchestrator.load_countries", lambda: [{"code": "US", "name": "United States"}])
+    monkeypatch.setattr("client_hunting.orchestrator.validate_data_files", lambda: [])
+    async def _ok_pw():
+        return True
+    orch._check_playwright_browsers = _ok_pw  # type: ignore[assignment]
+    orch._schedule_weekly = lambda: None  # type: ignore[assignment]
+
+    processed = []
+    async def _fake_niche(session_id, niche, country_code):
+        processed.append(niche)
+    orch._run_niche_pipeline = _fake_niche  # type: ignore[assignment]
+
+    await orch.start()
+    assert processed == ["n1"]
+    assert orch._last_run_reason == "group_complete"
+    row = db._conn.execute("SELECT status, current_group_idx, current_country_idx, current_niche_idx FROM sessions ORDER BY rowid DESC LIMIT 1").fetchone()
+    assert row["status"] == "running"
+    assert row["current_group_idx"] == 1
+    assert row["current_country_idx"] == 0
+    assert row["current_niche_idx"] == 0
     db.close()

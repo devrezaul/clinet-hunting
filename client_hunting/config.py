@@ -61,6 +61,7 @@ NOTION_RATE_LIMIT_BURST: int = int(os.getenv("NOTION_RATE_LIMIT_BURST", "1"))
 # Data files
 # ---------------------------------------------------------------------------
 NICHES_FILE: Path = CLIENT_HUNTING_DIR / "niches.json"
+NICHE_GROUPS_FILE: Path = CLIENT_HUNTING_DIR / "niche_groups.json"
 COUNTRIES_FILE: Path = CLIENT_HUNTING_DIR / "countries.json"
 DB_PATH: Path = DB_DIR / "client_hunting.db"
 
@@ -94,6 +95,7 @@ settings = type(
         "NOTION_RATE_LIMIT_RPS": NOTION_RATE_LIMIT_RPS,
         "NOTION_RATE_LIMIT_BURST": NOTION_RATE_LIMIT_BURST,
         "NICHES_FILE": NICHES_FILE,
+        "NICHE_GROUPS_FILE": NICHE_GROUPS_FILE,
         "COUNTRIES_FILE": COUNTRIES_FILE,
         "DB_PATH": DB_PATH,
         "CLIENT_HUNTING_LOG_PATH": CLIENT_HUNTING_LOG_PATH,

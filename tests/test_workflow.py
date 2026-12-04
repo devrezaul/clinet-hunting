@@ -37,5 +37,6 @@ def test_client_hunting_workflow_contract():
     # auto-dispatch next run if the session is still incomplete.
     assert "--max-runtime 19800" in text
     assert "timeout-minutes: 350" in text
-    assert "Dispatch next run if incomplete" in text
+    assert "Dispatch next run if incomplete or group boundary" in text
+    assert "run_reason" in text
     assert "client_hunting run --max-runtime 19800" in text

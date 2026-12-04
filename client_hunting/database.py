@@ -22,8 +22,9 @@ logger = logging.getLogger(__name__)
 
 _SESSIONS_COLUMNS = {
     "session_id", "country", "current_niche_idx", "current_country_idx",
-    "status", "started_at", "updated_at", "manually_stopped", "error",
-    "countries_total", "completed_niches", "completed_countries",
+    "current_group_idx", "status", "started_at", "updated_at", "manually_stopped",
+    "error", "countries_total", "groups_total", "completed_niches",
+    "completed_countries", "completed_groups",
 }
 _RECORDS_COLUMNS = {
     "id", "session_id", "fb_page_url", "store_root_url", "country", "niche",
@@ -51,11 +52,18 @@ CREATE TABLE IF NOT EXISTS sessions (
     session_id    TEXT PRIMARY KEY,
     country       TEXT,
     current_niche_idx INTEGER DEFAULT 0,
+    current_country_idx INTEGER DEFAULT 0,
+    current_group_idx INTEGER DEFAULT 0,
     status        TEXT DEFAULT 'running',
     started_at    TEXT,
     updated_at    TEXT,
     manually_stopped INTEGER DEFAULT 0,
-    error         TEXT
+    error         TEXT,
+    countries_total INTEGER DEFAULT 1,
+    groups_total INTEGER DEFAULT 0,
+    completed_niches INTEGER DEFAULT 0,
+    completed_countries INTEGER DEFAULT 0,
+    completed_groups INTEGER DEFAULT 0
 );
 
     CREATE TABLE IF NOT EXISTS niche_progress (
@@ -210,6 +218,18 @@ class ClientHuntingDB:
                 )
             except sqlite3.OperationalError:
                 pass  # Column already exists
+            # Migration: add group support columns
+            for col, ddl in [
+                ("current_group_idx", "ALTER TABLE sessions ADD COLUMN current_group_idx INTEGER DEFAULT 0"),
+                ("groups_total", "ALTER TABLE sessions ADD COLUMN groups_total INTEGER DEFAULT 0"),
+                ("completed_groups", "ALTER TABLE sessions ADD COLUMN completed_groups INTEGER DEFAULT 0"),
+                ("completed_niches", "ALTER TABLE sessions ADD COLUMN completed_niches INTEGER DEFAULT 0"),
+                ("completed_countries", "ALTER TABLE sessions ADD COLUMN completed_countries INTEGER DEFAULT 0"),
+            ]:
+                try:
+                    self._conn.execute(ddl)
+                except sqlite3.OperationalError:
+                    pass
             # Migration: add phone column to records
             try:
                 self._conn.execute(
@@ -305,20 +325,23 @@ class ClientHuntingDB:
     # Sessions
     # ------------------------------------------------------------------
 
-    def create_session(self, session_id: str, country: str, countries_total: int = 1) -> bool:
+    def create_session(
+        self, session_id: str, country: str, countries_total: int = 1, groups_total: int = 0
+    ) -> bool:
         """Create a new session. Returns ``False`` if it already exists."""
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             try:
                 self._conn.execute(
-                    """INSERT INTO sessions (session_id, country, status, started_at, updated_at, countries_total)
-                       VALUES (?, ?, 'running', ?, ?, ?)""",
-                    (session_id, country, now, now, countries_total),
+                    """INSERT INTO sessions
+                       (session_id, country, status, started_at, updated_at, countries_total, groups_total)
+                       VALUES (?, ?, 'running', ?, ?, ?, ?)""",
+                    (session_id, country, now, now, countries_total, groups_total),
                 )
                 self._conn.commit()
                 logger.info(
-                    "Session created: %s (country=%s, total_countries=%d)",
-                    session_id, country, countries_total,
+                    "Session created: %s (country=%s, countries=%d, groups=%d)",
+                    session_id, country, countries_total, groups_total,
                 )
                 return True
             except sqlite3.IntegrityError:
@@ -341,23 +364,62 @@ class ClientHuntingDB:
             self._conn.commit()
 
     def get_session_checkpoint(self, session_id: str) -> dict[str, Any] | None:
-        """Return checkpoint (niche_idx + country_idx) for a session, or None."""
+        """Return checkpoint (group/country/niche idx) for a session, or None."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT current_niche_idx, current_country_idx FROM sessions WHERE session_id = ?",
+                """SELECT current_niche_idx, current_country_idx, current_group_idx
+                   FROM sessions WHERE session_id = ?""",
                 (session_id,),
             ).fetchone()
-        return (
-            {
-                "current_niche_idx": row["current_niche_idx"],
-                "current_country_idx": row["current_country_idx"] or 0,
-            }
-            if row
-            else None
-        )
+        if not row:
+            return None
+        return {
+            "current_niche_idx": row["current_niche_idx"] or 0,
+            "current_country_idx": row["current_country_idx"] or 0,
+            "current_group_idx": row["current_group_idx"] or 0,
+        }
 
-    def update_session_checkpoint(self, session_id: str, niche_idx: int) -> None:
-        """Update the current_niche_idx checkpoint for a session."""
+    def update_session_checkpoint(
+        self,
+        session_id: str,
+        group_idx_or_niche_idx: int,
+        country_idx: int | None = None,
+        niche_idx: int | None = None,
+    ) -> None:
+        """Update session checkpoint.
+
+        Legacy: update_session_checkpoint(session_id, niche_idx)
+                update_session_checkpoint(session_id, niche_idx, country_idx)
+        New:    update_session_checkpoint(session_id, group_idx, country_idx, niche_idx)
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            if country_idx is not None and niche_idx is not None:
+                g_idx, c_idx, n_idx = group_idx_or_niche_idx, country_idx, niche_idx
+                self._conn.execute(
+                    """UPDATE sessions
+                       SET current_group_idx = ?, current_country_idx = ?, current_niche_idx = ?, updated_at = ?
+                       WHERE session_id = ?""",
+                    (g_idx, c_idx, n_idx, now, session_id),
+                )
+            elif country_idx is not None:
+                # Legacy: (session_id, niche_idx, country_idx)
+                n_idx, c_idx = group_idx_or_niche_idx, country_idx
+                self._conn.execute(
+                    """UPDATE sessions
+                       SET current_country_idx = ?, current_niche_idx = ?, updated_at = ?
+                       WHERE session_id = ?""",
+                    (c_idx, n_idx, now, session_id),
+                )
+            else:
+                n_idx = group_idx_or_niche_idx
+                self._conn.execute(
+                    """UPDATE sessions
+                       SET current_niche_idx = ?, updated_at = ?
+                       WHERE session_id = ?""",
+                    (n_idx, now, session_id),
+                )
+            self._conn.commit()
         with self._lock:
             self._conn.execute(
                 "UPDATE sessions SET current_niche_idx = ?, updated_at = ? WHERE session_id = ?",
@@ -380,7 +442,8 @@ class ClientHuntingDB:
                 """SELECT * FROM sessions
                    WHERE status != 'completed'
                    AND manually_stopped != 1
-                   ORDER BY current_country_idx DESC,
+                   ORDER BY current_group_idx DESC,
+                            current_country_idx DESC,
                             current_niche_idx DESC,
                             started_at DESC""",
             ).fetchall()
@@ -907,6 +970,8 @@ class ClientHuntingDB:
             "niches_total": niches_total,
             "countries_completed": session["current_country_idx"] if session else 0,
             "countries_total": session["countries_total"] if session else 0,
+            "groups_completed": session["current_group_idx"] if session else 0,
+            "groups_total": session["groups_total"] if session else 0,
         }
 
     # ------------------------------------------------------------------

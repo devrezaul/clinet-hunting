@@ -129,33 +129,37 @@ jobs:
           git pull --rebase origin "${GITHUB_REF_NAME:-main}" || true
           git push origin "HEAD:${GITHUB_REF_NAME:-main}"
 
-      - name: Dispatch next run if incomplete
-        # Never respawn on manual cancellation. Only dispatch after a safe
-        # checkpoint (successful run or app-level timeout), never after cancelled.
+      - name: Dispatch next run if incomplete or group boundary
+        # Dispatch on incomplete/deadline/group-boundary. Never respawn on manual cancel.
         if: ${{ always() && !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           python - <<'PY'
           import json, os, subprocess
+          from pathlib import Path
           from client_hunting.database import ClientHuntingDB
           from client_hunting.config import DB_PATH
 
           repo = os.environ['GITHUB_REPOSITORY']
           ref = os.environ.get('GITHUB_REF_NAME', 'main')
           workflow = 'client-hunting.yml'
+          run_reason_path = Path('data/client_hunting/run_reason.txt')
+          run_reason = run_reason_path.read_text(encoding='utf-8').strip() if run_reason_path.exists() else 'unknown'
 
           db = ClientHuntingDB(db_path=str(DB_PATH))
           try:
               row = db._conn.execute(
-                  "SELECT status FROM sessions ORDER BY rowid DESC LIMIT 1"
+                  "SELECT status, manually_stopped FROM sessions ORDER BY rowid DESC LIMIT 1"
               ).fetchone()
-              incomplete = bool(row and row['status'] != 'completed')
+              incomplete = bool(row and row['status'] != 'completed' and int(row['manually_stopped'] or 0) != 1)
           finally:
               db.close()
 
+          if run_reason in {'all_complete', 'stopped', 'manual_stop'}:
+              incomplete = False
           if not incomplete:
-              print(json.dumps({'incomplete': False, 'dispatched': False}))
+              print(json.dumps({'dispatch': False, 'run_reason': run_reason}))
               raise SystemExit(0)
 
           current_run_id = os.environ.get('GITHUB_RUN_ID', '')
@@ -179,12 +183,12 @@ jobs:
                   pass
 
           if already_queued:
-              print(json.dumps({'incomplete': True, 'dispatched': False, 'reason': 'existing_active_run'}))
+              print(json.dumps({'dispatch': False, 'run_reason': run_reason, 'reason': 'existing_active_run'}))
               raise SystemExit(0)
 
           subprocess.run(
               ['gh', 'workflow', 'run', workflow, '--repo', repo, '--ref', ref],
               check=False,
           )
-          print(json.dumps({'incomplete': True, 'dispatched': True}))
+          print(json.dumps({'dispatch': True, 'run_reason': run_reason}))
           PY

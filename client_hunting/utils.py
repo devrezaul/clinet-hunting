@@ -7,9 +7,10 @@ import secrets
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse, urlunparse
 
-from client_hunting.config import NICHES_FILE, COUNTRIES_FILE
+from client_hunting.config import NICHES_FILE, NICHE_GROUPS_FILE, COUNTRIES_FILE
 
 logger = logging.getLogger(__name__)
 
@@ -25,14 +26,79 @@ def generate_session_id() -> str:
     return f"ch_{ts}_{suffix}"
 
 
-def load_niches() -> list[str]:
-    """Load the list of niche keywords from ``niches.json``.
+def load_niche_groups() -> list[dict[str, Any]]:
+    """Load niche groups from ``niche_groups.json``.
 
-    Returns
-    -------
-    List of niche strings, or an empty list if the file is missing/invalid.
+    Returns validated groups in order: [{id,name,niches}]. Falls back to a
+    single flat group from ``niches.json`` for backward compatibility.
     """
-    return _load_string_list(NICHES_FILE, "niches")
+    try:
+        data = json.loads(NICHE_GROUPS_FILE.read_text(encoding="utf-8"))
+        groups = _validate_niche_groups(data)
+        if groups:
+            return groups
+        logger.warning("niche_groups.json invalid or empty — falling back to niches.json")
+    except FileNotFoundError:
+        logger.info("niche_groups.json not found — falling back to niches.json")
+    except (json.JSONDecodeError, OSError) as exc:
+        logger.warning("Failed to load niche_groups.json: %s", exc)
+
+    niches = _load_string_list(NICHES_FILE, "niches")
+    if not niches:
+        return []
+    return [{"id": "default", "name": "Default", "niches": niches}]
+
+
+def _validate_niche_groups(data: Any) -> list[dict[str, Any]]:
+    if not isinstance(data, list):
+        return []
+    seen_group_ids: set[str] = set()
+    seen_niches: set[str] = set()
+    groups: list[dict[str, Any]] = []
+    for i, item in enumerate(data):
+        if not isinstance(item, dict):
+            logger.warning("niche_groups[%d] is not an object", i)
+            return []
+        gid = str(item.get("id", "")).strip()
+        name = str(item.get("name", "")).strip()
+        niches = item.get("niches")
+        if not gid or not name or not isinstance(niches, list):
+            logger.warning("niche_groups[%d] missing id/name/niches", i)
+            return []
+        gid_key = gid.lower()
+        if gid_key in seen_group_ids:
+            logger.warning("Duplicate niche group id: %s", gid)
+            return []
+        seen_group_ids.add(gid_key)
+        cleaned: list[str] = []
+        for n in niches:
+            if not isinstance(n, str) or not n.strip():
+                logger.warning("niche_groups[%d] contains invalid niche", i)
+                return []
+            niche = n.strip()
+            key = niche.lower()
+            if key in seen_niches:
+                logger.warning("Duplicate niche across groups: %s", niche)
+                return []
+            seen_niches.add(key)
+            cleaned.append(niche)
+        if not cleaned:
+            logger.warning("niche_groups[%d] has no niches", i)
+            return []
+        groups.append({"id": gid, "name": name, "niches": cleaned})
+    return groups
+
+
+def load_niches() -> list[str]:
+    """Load niche keywords in execution order.
+
+    Prefers ``niche_groups.json``; falls back to legacy ``niches.json``.
+    """
+    groups = load_niche_groups()
+    niches: list[str] = []
+    for g in groups:
+        niches.extend(g.get("niches", []))
+    return niches
 
 
 def load_countries() -> list[dict[str, str]]:
@@ -62,26 +128,38 @@ def load_countries() -> list[dict[str, str]]:
 
 
 def validate_data_files() -> list[str]:
-    """Validate that the required data files exist and have content.
-
-    Returns
-    -------
-    A list of error messages (empty if everything is valid).
-    """
+    """Validate required data files exist and have content."""
     errors: list[str] = []
-    for label, path in [("niches.json", NICHES_FILE), ("countries.json", COUNTRIES_FILE)]:
-        if not path.exists():
-            errors.append(f"Missing {label}: {path}")
-            continue
-        if path.stat().st_size == 0:
-            errors.append(f"Empty {label}: {path}")
-            continue
+    # Niche groups preferred; niches.json kept for compatibility/fallback.
+    if NICHE_GROUPS_FILE.exists():
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not data:
-                errors.append(f"{label} has no data")
+            data = json.loads(NICHE_GROUPS_FILE.read_text(encoding="utf-8"))
+            groups = _validate_niche_groups(data)
+            if not groups:
+                errors.append(f"Invalid niche_groups.json: {NICHE_GROUPS_FILE}")
         except (json.JSONDecodeError, OSError) as exc:
-            errors.append(f"Invalid {label}: {exc}")
+            errors.append(f"Invalid niche_groups.json: {exc}")
+    elif NICHES_FILE.exists():
+        try:
+            data = json.loads(NICHES_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, list) or not [x for x in data if isinstance(x, str) and x.strip()]:
+                errors.append(f"Invalid niches.json: {NICHES_FILE}")
+        except (json.JSONDecodeError, OSError) as exc:
+            errors.append(f"Invalid niches.json: {exc}")
+    else:
+        errors.append(f"Missing niche_groups.json/niches.json in {NICHES_FILE.parent}")
+
+    if not COUNTRIES_FILE.exists():
+        errors.append(f"Missing countries.json: {COUNTRIES_FILE}")
+    elif COUNTRIES_FILE.stat().st_size == 0:
+        errors.append(f"Empty countries.json: {COUNTRIES_FILE}")
+    else:
+        try:
+            data = json.loads(COUNTRIES_FILE.read_text(encoding="utf-8"))
+            if not data:
+                errors.append("countries.json has no data")
+        except (json.JSONDecodeError, OSError) as exc:
+            errors.append(f"Invalid countries.json: {exc}")
     return errors
 
 

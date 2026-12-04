@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import os
+from pathlib import Path
 import sys
 from typing import Sequence
 
@@ -62,6 +63,15 @@ async def _cmd_run(*, max_runtime_seconds: int | None = None) -> int:
 
     orch = ClientHuntingOrchestrator()
     await orch.start(max_runtime_seconds=max_runtime_seconds)
+    reason = getattr(orch, "_last_run_reason", "unknown")
+    completed = reason == "all_complete"
+    reason_path = Path(os.getenv("CLIENT_HUNTING_RUN_REASON_FILE", "data/client_hunting/run_reason.txt"))
+    try:
+        reason_path.parent.mkdir(parents=True, exist_ok=True)
+        reason_path.write_text(reason + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    print(json.dumps({"completed": completed, "reason": reason}))
     return 0
 
 

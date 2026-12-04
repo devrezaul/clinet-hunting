@@ -67,6 +67,7 @@ from client_hunting.country_names import COUNTRY_NAMES
 from client_hunting.utils import (
     generate_session_id,
     load_niches,
+    load_niche_groups,
     load_countries,
     validate_data_files,
     canonical_store_url,
@@ -205,17 +206,20 @@ class ClientHuntingOrchestrator:
         # --- Start connectivity monitor ---
         await self._connectivity.start()
 
-        # --- Load data ---
-        niches = load_niches()
-        if not niches:
-            msg = "No niches loaded — cannot start session"
+        # --- Resolve niche groups + countries ---
+        groups = load_niche_groups()
+        if not groups:
+            msg = "No niche groups loaded — cannot start session"
             logger.error(msg)
             await self._notifier.send_message(f"\u274C {msg}")
             return
+        niches = [n for g in groups for n in g.get("niches", [])]
+        niches_total = len(niches)
 
         countries = load_countries()
         if not countries:
             countries = [{"code": "US", "name": "United States"}]
+            logger.warning("countries.json empty or missing — falling back to US only")
 
         # --- Find or create session ---
         unfinished = self._db.get_unfinished_sessions()
@@ -223,23 +227,26 @@ class ClientHuntingOrchestrator:
             session = unfinished[0]
             session_id = session["session_id"]
             logger.info("Resuming unfinished session: %s", session_id)
-            await self._notifier.send_message(
-                f"\u267B\uFE0F Resuming session {session_id}"
-            )
-            # Reset failed session back to running
+            await self._notifier.send_message(f"\u267B\uFE0F Resuming session {session_id}")
             if session.get("status") == "failed":
-                self._db.update_session(
-                    session_id, status="running", error=None,
-                )
+                self._db.update_session(session_id, status="running", error=None)
+            self._db.update_session(session_id, groups_total=len(groups), countries_total=len(countries))
         else:
             country = countries[0]["code"]
             session_id = generate_session_id()
-            self._db.create_session(session_id, country, countries_total=len(countries))
-            logger.info("New session created: %s (country=%s)", session_id, country)
+            self._db.create_session(
+                session_id, country, countries_total=len(countries), groups_total=len(groups)
+            )
+            logger.info(
+                "New session: %s countries=%d groups=%d niches=%d",
+                session_id, len(countries), len(groups), niches_total,
+            )
+            group_names = ", ".join(g.get("name", g.get("id", "?")) for g in groups)
             await self._notifier.send_message(
                 f"\U0001F680 New client hunting session started: {session_id}\n"
                 f"Countries: {len(countries)}\n"
-                f"Niches: {len(niches)}"
+                f"Groups: {len(groups)} ({group_names})\n"
+                f"Niches: {niches_total}"
             )
 
         # --- Mark stale sessions as failed (only one session at a time) ---
@@ -254,25 +261,30 @@ class ClientHuntingOrchestrator:
         self._current_session_id = session_id
 
         # --- Determine start indices ---
+        start_group_idx = 0
         start_country_idx = 0
         start_niche_idx = 0
         if unfinished:
             checkpoint = self._db.get_session_checkpoint(session_id)
             if checkpoint:
+                start_group_idx = checkpoint.get("current_group_idx", 0)
                 start_country_idx = checkpoint.get("current_country_idx", 0)
-                start_niche_idx = checkpoint["current_niche_idx"]
+                start_niche_idx = checkpoint.get("current_niche_idx", 0)
                 logger.info(
-                    "Resuming from country idx=%d, niche idx=%d",
-                    start_country_idx, start_niche_idx,
+                    "Resuming from group=%d country=%d niche=%d",
+                    start_group_idx, start_country_idx, start_niche_idx,
                 )
+
+        self._last_run_reason = "unknown"
 
         # --- Pipeline loop ---
         heartbeat_task = asyncio.create_task(self._heartbeat_loop(session_id))
         await mark_running_async("client_hunting")
-        pipeline_completed = False
+        pipeline_result: dict[str, Any] = {"completed": False, "reason": "unknown"}
         try:
-            pipeline_completed = await self._run_pipeline(
-                session_id, countries,
+            pipeline_result = await self._run_pipeline(
+                session_id, groups, countries,
+                start_group_idx=start_group_idx,
                 start_country_idx=start_country_idx,
                 start_niche_idx=start_niche_idx,
             )
@@ -284,9 +296,8 @@ class ClientHuntingOrchestrator:
                 location="orchestrator._run_pipeline",
             )
             self._db.update_session(session_id, status="failed", error=str(exc))
-            await self._notifier.send_message(
-                f"\U0001F4A5 Pipeline crashed: {exc}"
-            )
+            await self._notifier.send_message(f"\U0001F4A5 Pipeline crashed: {exc}")
+            pipeline_result = {"completed": False, "reason": "crash"}
         finally:
             heartbeat_task.cancel()
             try:
@@ -298,12 +309,15 @@ class ClientHuntingOrchestrator:
             await self._shopify_verifier.close()
             self._running = False
 
+        self._last_run_reason = str(pipeline_result.get("reason", "unknown"))
+        completed = bool(pipeline_result.get("completed"))
+
         # --- Summary ---
         summary = self._db.get_session_summary(session_id)
         bd = summary["breakdown"]
-        status_label = "Session Complete" if pipeline_completed else "Session Incomplete"
+        status_label = "Session Complete" if completed else "Session Incomplete"
         await self._notifier.send_message(
-            f"\U0001F4CA {status_label}\n"
+            f"\U0001F4CA {status_label} ({self._last_run_reason})\n"
             f"\U0001F4CB {session_id}\n"
             f"\U0001F30D Countries: {summary['countries_completed']}/{summary['countries_total']}\n"
             f"\U0001F4DA Niches: {summary['niches_completed']}/{summary['niches_total']}\n"
@@ -316,12 +330,11 @@ class ClientHuntingOrchestrator:
         )
 
         # Full-completion cleanup ONLY when the pipeline actually finished.
-        if pipeline_completed:
+        if completed:
             self._db.cleanup_completed_session()
-            # Clear the log file for a fresh start next run
             open(CLIENT_HUNTING_LOG_PATH, "w").close()
 
-        # --- Schedule weekly ---
+                # --- Schedule weekly ---
         self._schedule_weekly()
 
     def _try_acquire_lock(self) -> bool:
@@ -423,143 +436,155 @@ class ClientHuntingOrchestrator:
         return deadline is not None and time.monotonic() >= deadline
 
     async def _run_pipeline(
-        self, session_id: str, countries: list[dict],
-        start_country_idx: int = 0, start_niche_idx: int = 0,
-    ) -> bool:
-        """Execute the 7-phase pipeline for all countries and all niches.
+        self, session_id: str, groups: list[dict[str, Any]], countries: list[dict[str, str]],
+        start_group_idx: int = 0, start_country_idx: int = 0, start_niche_idx: int = 0,
+    ) -> dict[str, Any]:
+        """Execute pipeline in group -> country -> niche order.
 
-        Iterates over *countries* in the outer loop and *niches* in the inner
-        loop.  Sends a Telegram notification after each country completes,
-        and a final overview when all countries + niches are done.
-
-        Returns ``True`` only when the pipeline completed fully.
+        Returns a result dict: {completed: bool, reason: str}.
+        Reasons: all_complete, group_complete, deadline, stopped.
         """
-        niches = load_niches()
-        if not niches:
-            logger.warning("No niches to process")
-            return True
+        if not groups or not countries:
+            return {"completed": True, "reason": "all_complete"}
 
-        for c_idx, country_data in enumerate(countries):
+        total_groups = len(groups)
+        for g_idx, group in enumerate(groups):
             if self._stop_event.is_set():
                 logger.info("Pipeline: stop event received — breaking")
-                return False
-            if self._deadline_reached():
-                logger.info("Pipeline: runtime deadline reached before country %d — stopping early", c_idx + 1)
-                return False
-
-            # Skip countries before the start index (resume support)
-            if c_idx < start_country_idx:
-                logger.debug(
-                    "Skipping country idx=%d (%s)",
-                    c_idx, country_data.get("code", "?"),
-                )
+                return {"completed": False, "reason": "stopped"}
+            if g_idx < start_group_idx:
                 continue
 
-            country_code = country_data["code"]
-            country_name = country_data.get("name", country_code)
+            group_id = str(group.get("id", g_idx))
+            group_name = str(group.get("name", group_id))
+            niches = list(group.get("niches", []))
+            if not niches:
+                logger.warning("Skipping empty group: %s", group_name)
+                continue
 
             logger.info(
-                ">>> [%d/%d] Processing country: %s (%s)",
-                c_idx + 1, len(countries), country_name, country_code,
+                ">>> [%d/%d] Processing group: %s (%d niches, %d countries)",
+                g_idx + 1, total_groups, group_name, len(niches), len(countries),
             )
-            self._country_start_time = time.monotonic()
+            self._db.update_session(session_id, current_group_idx=g_idx)
 
-            # Reset niche start index for this country (only used on first resume)
-            niche_start = start_niche_idx if c_idx == start_country_idx else 0
-
-            for idx, niche in enumerate(niches):
+            group_country_start = start_country_idx if g_idx == start_group_idx else 0
+            for c_idx, country_data in enumerate(countries):
                 if self._stop_event.is_set():
                     logger.info("Pipeline: stop event received — breaking")
-                    return False
+                    return {"completed": False, "reason": "stopped"}
                 if self._deadline_reached():
+                    logger.info("Pipeline: runtime deadline reached before group=%s country=%d", group_name, c_idx + 1)
+                    return {"completed": False, "reason": "deadline"}
+                if c_idx < group_country_start:
+                    continue
+
+                country_code = country_data["code"]
+                country_name = country_data.get("name", country_code)
+                logger.info(
+                    ">>> Group %s [%d/%d] country %s (%s)",
+                    group_name, c_idx + 1, len(countries), country_name, country_code,
+                )
+                self._country_start_time = time.monotonic()
+
+                niche_start = (
+                    start_niche_idx
+                    if g_idx == start_group_idx and c_idx == group_country_start
+                    else 0
+                )
+                for idx, niche in enumerate(niches):
+                    if self._stop_event.is_set():
+                        logger.info("Pipeline: stop event received — breaking")
+                        return {"completed": False, "reason": "stopped"}
+                    if self._deadline_reached():
+                        logger.info(
+                            "Pipeline: runtime deadline reached before niche %s (%d/%d) group=%s country=%s",
+                            niche, idx + 1, len(niches), group_name, country_code,
+                        )
+                        return {"completed": False, "reason": "deadline"}
+                    if idx < niche_start:
+                        continue
+
+                    await self._connectivity.wait_for_online()
+                    await self._pause_event.wait()
+
+                    progress = self._db.get_niche_progress(
+                        session_id, niche, country=country_code, phase="overall",
+                    )
+                    if progress and progress.get("status") == "completed":
+                        logger.info("Niche already completed, skipping: %s", niche)
+                        self._db.update_session_checkpoint(session_id, g_idx, c_idx, idx + 1)
+                        continue
+
                     logger.info(
-                        "Pipeline: runtime deadline reached before niche %s (%d/%d) — stopping early",
-                        niche, idx + 1, len(niches),
+                        ">>> [%d/%d] niche=%s | group=%s | country=%s",
+                        idx + 1, len(niches), niche, group_name, country_code,
                     )
-                    return False
+                    await self._run_niche_pipeline(session_id, niche, country_code)
 
-                # Skip niches before the start index (resume support)
-                if idx < niche_start:
-                    logger.debug(
-                        "Skipping niche %s (idx=%d < start=%d)",
-                        niche, idx, niche_start,
+                    self._db.update_session_checkpoint(session_id, g_idx, c_idx, idx + 1)
+                    gc.collect()
+                    await asyncio.sleep(3)
+                    logger.info(
+                        "<<< [%d/%d] niche complete: %s | group=%s | country=%s",
+                        idx + 1, len(niches), niche, group_name, country_code,
                     )
-                    continue
 
-                await self._connectivity.wait_for_online()
-                await self._pause_event.wait()  # Respect pause
-
-                # Check if this niche was already completed (must check overall phase,
-                # not any single phase — scraping may be 'completed' while the
-                # overall pipeline still has pending phases)
-                progress = self._db.get_niche_progress(
-                    session_id, niche, country=country_code, phase="overall",
+                # Country done for this group
+                self._db.update_session_checkpoint(session_id, g_idx, c_idx + 1, 0)
+                self._db.update_session(
+                    session_id,
+                    current_group_idx=g_idx,
+                    current_country_idx=c_idx + 1,
+                    current_niche_idx=0,
                 )
-                if progress and progress.get("status") == "completed":
-                    logger.info("Niche already completed, skipping: %s", niche)
-                    continue
-
-                logger.info(
-                    ">>> [%d/%d] Processing niche: %s",
-                    idx + 1, len(niches), niche,
-                )
-
-                # Run niche pipeline (no timeout — let it complete naturally)
-                await self._run_niche_pipeline(session_id, niche, country_code)
-
-                # Persist checkpoint after each niche
-                self._db.update_session_checkpoint(session_id, idx + 1)
-
-                # Brief pause between niches for DNS/system to settle
-                # Force garbage collection to free any residual browser/memory
-                gc.collect()
-                await asyncio.sleep(3)
-
-                logger.info(
-                    "<<< [%d/%d] Niche complete: %s | checkpoint=%d",
-                    idx + 1, len(niches), niche, idx + 1,
+                country_elapsed = time.monotonic() - self._country_start_time
+                all_records = self._db.get_records_by_status(session_id)
+                country_recs = [r for r in all_records if r.get("country") == country_code]
+                group_niche_set = set(niches)
+                group_recs = [r for r in country_recs if r.get("niche") in group_niche_set]
+                done = sum(1 for r in group_recs if r.get("status") == "Done")
+                analyzed = sum(1 for r in group_recs if r.get("status") == "Analyzed")
+                fb_checked = sum(1 for r in group_recs if r.get("status") == "fb_checked")
+                new_st = sum(1 for r in group_recs if r.get("status") == "New")
+                skipped = sum(1 for r in group_recs if r.get("status") == "Skip")
+                await self._notifier.send_message(
+                    f"\u2705 Group {g_idx + 1}/{total_groups}: {group_name}\n"
+                    f"\U0001F30D Country {c_idx + 1}/{len(countries)}: {country_name} ({country_code})\n"
+                    f"\u23F1 Duration: {country_elapsed / 60:.1f} min\n"
+                    f"\U0001F4CA Group-country records: {len(group_recs)}\n"
+                    f"   \u2705 Done: {done}\n"
+                    f"   \U0001F50D Analyzed: {analyzed}\n"
+                    f"   \U0001F50D fb_checked: {fb_checked}\n"
+                    f"   \U0001F195 New: {new_st}\n"
+                    f"   \u23ED Skip: {skipped}"
                 )
 
-            # Mark country checkpoint and reset niche index for next country
+            # Group complete across all countries -> checkpoint next group and exit for fresh dispatch
+            next_group_idx = g_idx + 1
             self._db.update_session(
-                session_id, current_country_idx=c_idx + 1, current_niche_idx=0,
+                session_id,
+                current_group_idx=next_group_idx,
+                current_country_idx=0,
+                current_niche_idx=0,
+                status="running",
             )
-            logger.info(
-                "Country %s (%s) complete — checkpoint at idx=%d",
-                country_name, country_code, c_idx + 1,
-            )
-            # Per spec: detailed per-country notification
-            country_elapsed = time.monotonic() - self._country_start_time
-            all_records = self._db.get_records_by_status(session_id)
-            country_recs = [r for r in all_records if r.get("country") == country_code]
-            done = sum(1 for r in country_recs if r.get("status") == "Done")
-            analyzed = sum(1 for r in country_recs if r.get("status") == "Analyzed")
-            fb_checked = sum(1 for r in country_recs if r.get("status") == "fb_checked")
-            new_st = sum(1 for r in country_recs if r.get("status") == "New")
-            skipped = sum(1 for r in country_recs if r.get("status") == "Skip")
+            self._db.update_session_checkpoint(session_id, next_group_idx, 0, 0)
             await self._notifier.send_message(
-                f"\u2705 Country {c_idx + 1}/{len(countries)}: "
-                f"{country_name} ({country_code})\n"
-                f"\u23F1 Duration: {country_elapsed / 60:.1f} min\n"
-                f"\U0001F4CA Total: {len(country_recs)} records\n"
-                f"   \u2705 Done: {done}\n"
-                f"   \U0001F50D Analyzed: {analyzed}\n"
-                f"   \U0001F50D fb_checked: {fb_checked}\n"
-                f"   \U0001F195 New: {new_st}\n"
-                f"   \u23ED Skip: {skipped}\n"
-                f"\u27A1\uFE0F Moving to next country."
+                f"\U0001F3C1 Group complete: {group_name} ({g_idx + 1}/{total_groups})\n"
+                f"Next: {'fresh run for next group' if next_group_idx < total_groups else 'all groups complete'}"
             )
+            if next_group_idx < total_groups:
+                return {"completed": False, "reason": "group_complete", "group": group_name, "next_group_idx": next_group_idx}
 
-        # Mark session complete
+        # All groups/countries done
         self._db.update_session(session_id, status="completed")
         logger.info("Pipeline complete for session %s", session_id)
-        # Backfill: update any Notion cards that still have no email once
-        # every country is done. No extra reporting.
         try:
             await self.backfill_notion_emails()
         except Exception as exc:
             logger.warning("Notion email backfill failed: %s", exc)
-        return True
+        return {"completed": True, "reason": "all_complete"}
 
     async def _run_niche_pipeline(
         self, session_id: str, niche: str, country: str
