@@ -1135,8 +1135,8 @@ class ClientHuntingOrchestrator:
         if not fb_page_url:
             return ""
 
-        # Fallback: only trust numeric ID from URL for profile.php?id=... or /<digits>.
-        # /people/Name/<digits> often differs from real Page ID (transparency Page ID is authoritative).
+        # Candidate numeric ID from URL (profile.php?id=... or /<digits>).
+        # Not trusted as authoritative Page ID; transparency-parsed Page ID wins.
         url_path_id = ""
         try:
             m_profile = re.search(r"facebook\.com/profile\.php\?id=(\d{10,})", fb_page_url)
@@ -1542,40 +1542,38 @@ class ClientHuntingOrchestrator:
             )
             return "New"
         elif not fb_page_id:
-            if url_path_id:
-                fb_page_id = url_path_id
-                extra["fb_page_id"] = fb_page_id
-                if not fb_ad_library_link:
-                    fb_ad_library_link = (
-                        "https://www.facebook.com/ads/library/"
-                        f"?ad_type=all&country=ALL"
-                        f"&source=page-transparency-widget"
-                        f"&view_all_page_id={fb_page_id}"
-                    )
-                    extra["fb_ad_library_link"] = fb_ad_library_link
-                logger.info(
-                    "FB enrichment: using page_id from URL for %s -> %s",
-                    fb_page_url, fb_page_id,
-                )
-                self._db.update_record_status(
-                    session_id,
-                    record["store_root_url"],
-                    status="fb_checked",
-                    **{k: v for k, v in extra.items() if v is not None},
-                )
-                logger.info(
-                    "FB enrichment: %s → page_id=%s created=%s",
-                    fb_page_url,
-                    fb_page_id,
-                    fb_page_creation_date or "?",
-                )
-                return "fb_checked"
-            unavailable = any(x in (text or "").lower() for x in ["content isn't available", "this page isn't available", "page not found", "you must log in"])
-            reason = "No fb_page_id found — page not available" if unavailable else "No fb_page_id found — enrichment could not parse page"
-            logger.warning(
-                "FB enrichment: no page_id found for %s — %s",
-                fb_page_url, "page not available, skipping" if unavailable else "could not parse page_id, skipping",
+            unavailable = any(
+                x in (text or "").lower()
+                for x in [
+                    "content isn't available",
+                    "this page isn't available",
+                    "page not found",
+                    "you must log in",
+                ]
             )
+            if url_path_id and not unavailable:
+                reason = (
+                    "No fb_page_id found — transparency parse failed; "
+                    "URL numeric id not trusted"
+                )
+                logger.warning(
+                    "FB enrichment: no page_id parsed for %s (url_id=%s) — skipping",
+                    fb_page_url,
+                    url_path_id,
+                )
+            else:
+                reason = (
+                    "No fb_page_id found — page not available"
+                    if unavailable
+                    else "No fb_page_id found — enrichment could not parse page"
+                )
+                logger.warning(
+                    "FB enrichment: no page_id found for %s — %s",
+                    fb_page_url,
+                    "page not available, skipping"
+                    if unavailable
+                    else "could not parse page_id, skipping",
+                )
             self._db.update_record_status(
                 session_id,
                 record["store_root_url"],
