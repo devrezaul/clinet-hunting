@@ -41,8 +41,30 @@ logger = logging.getLogger("scrape_helper")
 
 CARD_SELECTOR = "div.xh8yej3"
 MAX_SCROLLS = 300
-SCROLL_WAIT_MS = 800
-STALL_LIMIT = 4
+SCROLL_WAIT_MS = 1000
+STALL_LIMIT = 8
+SCROLL_DEADLINE_S = 90
+
+# Lightweight count of real ad cards (for stall detection). Counts
+# div.xh8yej3 elements that look like actual ad cards, not generic wrappers.
+_COUNT_REAL_CARDS_JS = r"""() => {
+    const cards = document.querySelectorAll('div.xh8yej3');
+    let n = 0;
+    for (const card of cards) {
+        const text = card.innerText || '';
+        if (!text.includes('Library ID')) continue;
+        if (text.includes('ads use this creative')) continue;
+        // Avoid counting parent wrappers that contain nested ad cards.
+        let hasNestedAd = false;
+        for (const child of card.querySelectorAll('div.xh8yej3')) {
+            const ct = child.innerText || '';
+            if (ct.includes('Library ID') && !ct.includes('ads use this creative')) { hasNestedAd = true; break; }
+        }
+        if (hasNestedAd) continue;
+        n++;
+    }
+    return n;
+}"""
 
 # Extracts (fb_url, cta_urls) pairs from loaded ad cards. Kept as a single
 # source of truth so a retry after "execution context destroyed" reuses it.
@@ -178,59 +200,79 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                 page.goto(url, wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(3000)
 
-            for scroll_step in range(MAX_SCROLLS):
+            import time as _time
+            deadline = _time.monotonic() + SCROLL_DEADLINE_S
+
+            def _count_cards() -> int:
                 try:
-                    page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                    return int(page.evaluate(_COUNT_REAL_CARDS_JS) or 0)
+                except Exception:
+                    # Fallback to generic selector count if JS fails
+                    try:
+                        return int(page.evaluate(f"document.querySelectorAll('{CARD_SELECTOR}').length") or 0)
+                    except Exception:
+                        raise
+
+            try:
+                count = _count_cards()
+            except Exception:
+                count = 0
+            prev_count = count
+            stall_count = 0
+
+            for scroll_step in range(MAX_SCROLLS):
+                if _time.monotonic() >= deadline:
+                    logger.info("Scroll deadline reached at %d cards", count)
+                    break
+                if count >= max_cards:
+                    logger.info("Card cap reached (%d >= %d)", count, max_cards)
+                    break
+                try:
+                    # Scroll both window and last real ad card into view.
+                    page.evaluate("""() => {
+                        window.scrollTo(0, document.body.scrollHeight);
+                        const cards = Array.from(document.querySelectorAll('div.xh8yej3'));
+                        for (let i = cards.length - 1; i >= 0; i--) {
+                            const t = cards[i].innerText || '';
+                            if (t.includes('Library ID') && !t.includes('ads use this creative')) {
+                                cards[i].scrollIntoView({block: 'end'});
+                                break;
+                            }
+                        }
+                    }""")
                 except Exception:
                     pass
                 page.wait_for_timeout(SCROLL_WAIT_MS)
 
                 try:
-                    count = page.evaluate(
-                        f"document.querySelectorAll('{CARD_SELECTOR}').length"
-                    )
+                    count = _count_cards()
                 except Exception:
-                    # Execution context destroyed (page navigated away, e.g.
-                    # a redirect or login/challenge) — reload the target and
-                    # resume instead of failing the whole niche scrape.
                     logger.warning(
                         "Scroll %d: execution context lost — reloading page",
                         scroll_step + 1,
                     )
                     try:
                         reload_page()
-                        count = page.evaluate(
-                            f"document.querySelectorAll('{CARD_SELECTOR}').length"
-                        )
+                        count = _count_cards()
                     except Exception:
-                        logger.warning(
-                            "Scroll %d: reload failed — stopping scroll",
-                            scroll_step + 1,
-                        )
+                        logger.warning("Scroll %d: reload failed — stopping scroll", scroll_step + 1)
                         break
 
-                if count >= max_cards:
-                    logger.info(
-                        "Card cap reached (%d >= %d)", count, max_cards,
-                    )
-                    break
                 if count == prev_count:
                     stall_count += 1
                 else:
                     if count > prev_count:
                         logger.info(
-                            "Scroll %d: cards=%d (+%d)",
+                            "Scroll %d: real_cards=%d (+%d)",
                             scroll_step + 1, count, count - prev_count,
                         )
                     stall_count = 0
                 if stall_count >= STALL_LIMIT:
-                    logger.info(
-                        "Stall limit reached at %d cards", count,
-                    )
+                    logger.info("Stall limit reached at %d real cards", count)
                     break
                 prev_count = count
 
-            logger.info("Loaded %d cards for niche=%s", count, niche)
+            logger.info("Loaded %d real cards for niche=%s", count, niche)
 
             raw_fb_urls = []
             try:
