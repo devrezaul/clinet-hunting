@@ -129,8 +129,9 @@ jobs:
           git pull --rebase origin "${GITHUB_REF_NAME:-main}" || true
           git push origin "HEAD:${GITHUB_REF_NAME:-main}"
 
-      - name: Dispatch next run if incomplete or group boundary
-        # Dispatch on incomplete/deadline/group-boundary. Never respawn on manual cancel.
+      - name: Dispatch next run (continue or loop)
+        # Dispatch on incomplete/deadline/group-boundary, and loop after all_complete.
+        # Never respawn on manual cancel/stopped.
         if: ${{ always() && !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -156,8 +157,14 @@ jobs:
           finally:
               db.close()
 
-          if run_reason in {'all_complete', 'stopped', 'manual_stop'}:
-              incomplete = False
+          if run_reason in {'stopped', 'manual_stop'}:
+              print(json.dumps({'dispatch': False, 'run_reason': run_reason}))
+              raise SystemExit(0)
+
+          # Always loop forever: after a full cycle, start a fresh run.
+          if run_reason == 'all_complete':
+              incomplete = True
+
           if not incomplete:
               print(json.dumps({'dispatch': False, 'run_reason': run_reason}))
               raise SystemExit(0)

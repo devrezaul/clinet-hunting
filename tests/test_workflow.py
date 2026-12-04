@@ -11,7 +11,7 @@ def test_client_hunting_workflow_contract():
     assert wf.exists(), "workflow file missing"
     data = yaml.safe_load(wf.read_text())
 
-    # manual dispatch only (no cron); no time limit, no self-dispatched chaining
+    # no cron schedule; chained workflow_dispatch loops after all_complete
     on = data.get("on") or data.get(True) or {}
     assert "workflow_dispatch" in on
     assert "schedule" not in on
@@ -37,6 +37,10 @@ def test_client_hunting_workflow_contract():
     # auto-dispatch next run if the session is still incomplete.
     assert "--max-runtime 19800" in text
     assert "timeout-minutes: 350" in text
-    assert "Dispatch next run if incomplete or group boundary" in text
+    assert "Dispatch next run (continue or loop)" in text
     assert "run_reason" in text
     assert "client_hunting run --max-runtime 19800" in text
+    # Always loop forever after all_complete; never respawn on manual stop/cancel.
+    assert "run_reason == 'all_complete'" in text
+    assert "incomplete = True" in text
+    assert "run_reason in {'stopped', 'manual_stop'}" in text
