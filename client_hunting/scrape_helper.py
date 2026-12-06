@@ -357,7 +357,8 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                             title: document.title || '',
                             url: location.href || '',
                             body_len: (document.body?.innerText || '').length,
-                            login: t.includes('log in to see more') || t.includes('log in to continue') || t.includes('create new account'),
+                            login_wall: t.includes('log in to see more') || t.includes('log in to continue') || t.includes('create new account') || t.includes('join facebook'),
+                            login_text: t.includes('log in') || t.includes('login'),
                             checkpoint: t.includes('confirm your identity') || t.includes('we suspended'),
                             something_wrong: t.includes('something went wrong'),
                             see_more_results_text: t.includes('see more results'),
@@ -475,7 +476,14 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                         try:
                             clue = page.evaluate("""() => {
                                 const t=(document.body?.innerText||'').toLowerCase();
-                                return {login: t.includes('log in') || t.includes('login'), something_wrong: t.includes('something went wrong'), see_more: t.includes('see more results'), end: t.includes('end of results')};
+                                return {
+                                    login_wall: t.includes('log in to see more') || t.includes('log in to continue') || t.includes('create new account') || t.includes('join facebook'),
+                                    login_text: t.includes('log in') || t.includes('login'),
+                                    something_wrong: t.includes('something went wrong'),
+                                    see_more: t.includes('see more results'),
+                                    end: t.includes('end of results'),
+                                    body_len: (document.body?.innerText||'').length,
+                                };
                             }""")
                         except Exception:
                             clue = {}
@@ -535,6 +543,10 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                     end_of_results = bool(_safe_eval(_END_OF_RESULTS_JS, default=False, label="end_of_results"))
                     logger.info("Stall limit reached at %d real cards (last_growth_%ds_ago end_of_results=%s) diag=%s", count, int(_time.monotonic() - last_growth_at), end_of_results, diag)
                     if end_of_results or (not CLICK_SEE_MORE):
+                        break
+                    # If FB is showing a login wall / checkpoint, more clicks won't load results.
+                    if isinstance(diag, dict) and (diag.get("login_wall") or diag.get("checkpoint") or diag.get("something_wrong")):
+                        logger.warning("Stopping: FB page indicates login_wall/checkpoint/error (no more guest results). diag=%s", {k: diag.get(k) for k in ("login_wall","login_text","checkpoint","something_wrong","body_len","title")})
                         break
                     # FB sometimes pauses lazy loading; do a few hard recovery attempts before giving up.
                     if stall_count >= STALL_LIMIT + 15:
