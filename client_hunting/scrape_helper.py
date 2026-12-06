@@ -137,11 +137,15 @@ _CLICK_SEE_MORE_JS = r"""() => {
     return null;
 }"""
 
+_END_OF_RESULTS_JS = r"""() => {
+    const t = (document.body?.innerText || '').toLowerCase();
+    return t.includes('end of results') || t.includes('no more results');
+}"""
+
 # Extracts (fb_url, cta_urls) pairs from loaded ad cards. Kept as a single
 # source of truth so a retry after "execution context destroyed" reuses it.
 _EXTRACT_CARD_JS = r"""() => {
     const results = [];
-    const seen = new Set();
 
     function extractUrl(href) {
         if (!href) return null;
@@ -219,8 +223,7 @@ _EXTRACT_CARD_JS = r"""() => {
         const ctaUrls = getCtaUrls(card);
         if (ctaUrls.length === 0) continue;
         const fbUrl = getFbPageUrl(card);
-        if (fbUrl && !seen.has(fbUrl)) {
-            seen.add(fbUrl);
+        if (fbUrl) {
             results.push({ fb_url: fbUrl, cta_urls: ctaUrls });
         }
     }
@@ -260,25 +263,36 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
     stores: list[dict] = []
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
-        )
+        executable_path = os.getenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH") or None
+        launch_kwargs = {
+            "headless": os.getenv("HEADLESS", "true").lower() not in ("false", "0", "no"),
+            "args": ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+        }
+        if executable_path:
+            launch_kwargs["executable_path"] = executable_path
+        browser = pw.chromium.launch(**launch_kwargs)
         context = browser.new_context(
             viewport={"width": 1920, "height": 1080},
+            locale="en-US",
             user_agent=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/125.0.0.0 Safari/537.36"
+                "Chrome/131.0.0.0 Safari/537.36"
             ),
         )
         context.route("**/*", _handle_route)
+        context.set_default_timeout(30000)
         page = context.new_page()
+        page.set_default_timeout(30000)
 
         success = False
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(1500)
+            try:
+                page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
 
             for _ in range(5):
                 ok = page.evaluate("() => document && document.body !== null")
@@ -296,33 +310,33 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                 page.wait_for_timeout(3000)
 
             import time as _time
-            deadline = _time.monotonic() + max(30, SCROLL_DEADLINE_S)
+            deadline = (_time.monotonic() + SCROLL_DEADLINE_S) if SCROLL_DEADLINE_S > 0 else None
+
+            def _safe_eval(js: str, *, default=None, label: str = "eval"):
+                try:
+                    return page.evaluate(js)
+                except Exception as e:
+                    logger.warning("%s failed: %s", label, e)
+                    return default
 
             def _count_cards() -> int:
-                try:
-                    return int(page.evaluate(_COUNT_REAL_CARDS_JS) or 0)
-                except Exception:
+                val = _safe_eval(_COUNT_REAL_CARDS_JS, default=None, label="count_real_cards")
+                if val is None:
                     # Fallback to generic selector count if JS fails
-                    try:
-                        return int(page.evaluate(f"document.querySelectorAll('{CARD_SELECTOR}').length") or 0)
-                    except Exception:
-                        raise
+                    val = _safe_eval(f"() => document.querySelectorAll('{CARD_SELECTOR}').length", default=None, label="count_selector")
+                if val is None:
+                    raise RuntimeError("card count evaluate failed")
+                return int(val or 0)
 
             def _diagnose() -> dict:
-                try:
-                    d = page.evaluate(_DIAGNOSE_JS)
-                    return d if isinstance(d, dict) else {}
-                except Exception:
-                    return {}
+                d = _safe_eval(_DIAGNOSE_JS, default={}, label="diagnose")
+                return d if isinstance(d, dict) else {}
 
             def _click_see_more() -> str | None:
                 if not CLICK_SEE_MORE:
                     return None
-                try:
-                    clicked = page.evaluate(_CLICK_SEE_MORE_JS)
-                    return str(clicked) if clicked else None
-                except Exception:
-                    return None
+                clicked = _safe_eval(_CLICK_SEE_MORE_JS, default=None, label="click_see_more")
+                return str(clicked) if clicked else None
 
             try:
                 count = _count_cards()
@@ -334,38 +348,41 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
             logger.info("Scroll start niche=%s target=%s max_scrolls=%s stall_limit=%s deadline_s=%s wait_ms=%s", niche, max_cards, MAX_SCROLLS, STALL_LIMIT, SCROLL_DEADLINE_S, SCROLL_WAIT_MS)
 
             for scroll_step in range(MAX_SCROLLS):
-                if _time.monotonic() >= deadline:
-                    logger.info("Scroll deadline reached at %d real cards after %ds", count, int(_time.monotonic() - (deadline - max(30, SCROLL_DEADLINE_S))))
+                if deadline is not None and _time.monotonic() >= deadline:
+                    logger.info("Scroll deadline reached at %d real cards", count)
                     break
                 if count >= max_cards:
                     logger.info("Card cap reached (%d >= %d)", count, max_cards)
                     break
+                if scroll_step % 10 == 0:
+                    logger.info("Scroll tick %d: current real_cards=%d", scroll_step + 1, count)
+                _safe_eval("() => window.scrollTo(0, document.body.scrollHeight)", default=None, label="scroll")
                 try:
-                    # Scroll both window and last real ad card into view; also nudge with End key.
-                    page.evaluate(r"""() => {
-                        window.scrollTo(0, document.body.scrollHeight);
-                        const cards = Array.from(document.querySelectorAll('div.xh8yej3'));
-                        for (let i = cards.length - 1; i >= 0; i--) {
-                            const t = cards[i].innerText || '';
-                            const hasId = t.includes('Library ID') || /Library ID\s*[:#]?\s*\d+/.test(t);
-                            if (hasId && !t.includes('ads use this creative') && !t.includes('See summary details')) {
-                                cards[i].scrollIntoView({block: 'end'});
-                                break;
-                            }
-                        }
-                    }""")
-                    try:
-                        page.keyboard.press('End')
-                    except Exception:
-                        pass
+                    page.keyboard.press('End')
+                except Exception:
+                    pass
+                try:
+                    page.mouse.wheel(0, 2500)
                 except Exception:
                     pass
 
                 clicked = _click_see_more()
-                page.wait_for_timeout(SCROLL_WAIT_MS)
+                try:
+                    page.wait_for_timeout(SCROLL_WAIT_MS)
+                except Exception:
+                    pass
                 if clicked:
                     # Give FB time to render newly loaded results after clicking.
-                    page.wait_for_timeout(1500)
+                    try:
+                        page.wait_for_timeout(1500)
+                    except Exception:
+                        pass
+                # periodic small wait to let lazy render settle on heavy pages
+                if scroll_step % 25 == 0 and scroll_step > 0:
+                    try:
+                        page.wait_for_timeout(1000)
+                    except Exception:
+                        pass
 
                 try:
                     count = _count_cards()
@@ -408,8 +425,41 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                                 last_growth_at = _time.monotonic()
                 if stall_count >= STALL_LIMIT:
                     diag = _diagnose()
-                    logger.info("Stall limit reached at %d real cards (last_growth_%ds_ago) diag=%s", count, int(_time.monotonic() - last_growth_at), diag)
-                    break
+                    end_of_results = bool(_safe_eval(_END_OF_RESULTS_JS, default=False, label="end_of_results"))
+                    logger.info("Stall limit reached at %d real cards (last_growth_%ds_ago end_of_results=%s) diag=%s", count, int(_time.monotonic() - last_growth_at), end_of_results, diag)
+                    if end_of_results or (not CLICK_SEE_MORE):
+                        break
+                    # FB sometimes pauses lazy loading; do a few hard recovery attempts before giving up.
+                    if stall_count >= STALL_LIMIT + 15:
+                        logger.info("Stopping after extended stall at %d real cards", count)
+                        break
+                    if stall_count % 5 == 0:
+                        try:
+                            page.mouse.wheel(0, -1200)
+                            page.wait_for_timeout(500)
+                            page.mouse.wheel(0, 2400)
+                            page.keyboard.press('End')
+                            page.wait_for_timeout(1200)
+                            extra = _click_see_more()
+                            if extra:
+                                logger.info("Recovery click after stall: %r", extra)
+                                page.wait_for_timeout(2000)
+                        except Exception:
+                            pass
+                        try:
+                            new_count = _count_cards()
+                        except Exception:
+                            new_count = count
+                        if new_count > count:
+                            logger.info("Recovered after stall: real_cards=%d (+%d)", new_count, new_count - count)
+                            count = new_count
+                            prev_count = count
+                            stall_count = 0
+                            last_growth_at = _time.monotonic()
+                            continue
+                    # keep looping (don't mark growth, but don't break yet)
+                    prev_count = count
+                    continue
                 prev_count = count
 
             diag = _diagnose()
@@ -437,6 +487,7 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
 
             seen_pages: dict[str, dict] = {}
             reject = {"no_store_url": 0, "invalid_store_url": 0, "no_store_root": 0, "no_fb_page": 0, "duplicate_fb_page": 0}
+            samples_no_store = []
             for raw in raw_fb_urls:
                 fb_url = raw.get("fb_url", "")
                 cta_urls = raw.get("cta_urls", [])
@@ -445,6 +496,8 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                 store_url = _first_store_url(cta_urls)
                 if not store_url:
                     reject["no_store_url"] += 1
+                    if len(samples_no_store) < 5:
+                        samples_no_store.append(cta_urls[:3])
                     continue
 
                 actual_url = FacebookScraper._resolve_facebook_redirect(store_url)
@@ -473,6 +526,8 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                     reject["duplicate_fb_page"] += 1
 
             stores = list(seen_pages.values())
+            if samples_no_store:
+                logger.info("Sample rejected CTA URLs (no_store_url): %s", samples_no_store)
             logger.info("After filtering: %d unique stores (rejects=%s)", len(stores), reject)
             success = True
 

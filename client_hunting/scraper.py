@@ -55,9 +55,10 @@ EXCLUDED_DOMAINS = {
 JUNK_HOST_SUBSTRINGS = {
     "adjust.com", "appsflyer", "play.google.com", "apps.apple.com",
     "itunes.apple.com", "google.com",
-    "facebook.com", "fb.com", "youtube.com", "youtu.be", "instagram.com",
+    "facebook.com", "fb.com", "fb.me", "youtube.com", "youtu.be", "instagram.com",
     "tiktok.com", "twitter.com", "pinterest.com", "linkedin.com",
     "whatsapp.com", "telegram", "vk.com", "messenger.com",
+    "bit.ly", "tinyurl.com", "linktr.ee", "beacons.ai", "cutt.ly", "shorturl.", "goo.gl",
     "dramabox", "storyreel", "vibeshort", "dramawave", "shorttv",
     "goodnovel", "fixbt", "zrgnovel", "h5short", "netshort",
     "drama-business", "novelink",
@@ -254,9 +255,8 @@ class FacebookScraper:
             # Reject junk ad-lander paths
             if JUNK_PATH_RE.search(parsed.path):
                 return False
-            # Require a store/product/catalog path marker
-            if not any(marker in parsed.path for marker in _STORE_PATH_MARKERS):
-                return False
+            # Prefer store/product/catalog paths, but allow other non-junk landing
+        # pages too; downstream Shopify verification filters non-Shopify sites.
             return True
         except Exception:
             return False
