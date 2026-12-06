@@ -21,6 +21,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 
 from playwright.sync_api import sync_playwright
@@ -122,19 +123,35 @@ _DIAGNOSE_JS = r"""() => {
 
 # Click "See more results" / similar FB Ad Library load-more controls.
 _CLICK_SEE_MORE_JS = r"""() => {
-    const needles = ['see more results', 'see more', 'view more results', 'view more'];
-    const clickables = Array.from(document.querySelectorAll('div[role="button"], span[role="button"], button, a[role="link"]'));
+    const needles = ['see more results', 'see more', 'view more results', 'view more', 'see all', 'more results'];
+    const clickables = Array.from(document.querySelectorAll('div[role="button"], span[role="button"], a[role="button"], a[role="link"], button, [role="button"]'));
+    const candidates = [];
     for (const el of clickables) {
-        const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+        const t = (el.innerText || el.textContent || '').trim().toLowerCase().replace(/\s+/g, ' ');
         if (!t) continue;
-        if (needles.some(n => t === n || t.includes(n))) {
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) continue;
-            el.click();
-            return t.slice(0, 60);
-        }
+        const matched = needles.some(n => t === n || t.includes(n));
+        if (!matched) continue;
+        // Avoid ad creative CTAs like "click to see more👉" inside cards.
+        if (t.includes('click to see more')) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const visible = r.bottom > 0 && r.top < window.innerHeight;
+        const area = r.width * r.height;
+        candidates.push({el, t, visible, area, y: r.y, w: r.width, h: r.height});
     }
-    return null;
+    // Prefer exact/clean "see more results" then visible large buttons.
+    candidates.sort((a,b) => {
+        const score = (c) => (c.t === 'see more results' ? 1000 : 0)
+            + (c.t === 'see more' ? 800 : 0)
+            + (c.visible ? 200 : 0)
+            + Math.min(c.area / 1000, 100);
+        return score(b) - score(a);
+    });
+    const pick = candidates[0];
+    if (!pick) return null;
+    try { pick.el.scrollIntoView({block: 'center'}); } catch(e) {}
+    pick.el.click();
+    return pick.t.slice(0, 60);
 }"""
 
 _END_OF_RESULTS_JS = r"""() => {
@@ -332,10 +349,35 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                 d = _safe_eval(_DIAGNOSE_JS, default={}, label="diagnose")
                 return d if isinstance(d, dict) else {}
 
+            def _count_see_more() -> int:
+                v = _safe_eval(r"""() => Array.from(document.querySelectorAll('div[role=\"button\"],span[role=\"button\"],a[role=\"button\"],a[role=\"link\"],button,[role=\"button\"]')).filter(el=>{const t=(el.innerText||el.textContent||'').trim().toLowerCase(); if(!t) return false; if(t.includes('click to see more')) return false; return t==='see more'||t==='see more results'||t.includes('see more results')||t.includes('view more results');}).length""", default=0, label='count_see_more')
+                try:
+                    return int(v or 0)
+                except Exception:
+                    return 0
+
             def _click_see_more() -> str | None:
                 if not CLICK_SEE_MORE:
                     return None
                 clicked = _safe_eval(_CLICK_SEE_MORE_JS, default=None, label="click_see_more")
+                if not clicked:
+                    # Fallback: click by visible text via locator (handles anchors/spans).
+                    try:
+                        loc = page.get_by_role('button', name=re.compile(r'^see more results$|^see more$', re.I))
+                        if loc.count() > 0:
+                            loc.first.scroll_into_view_if_needed(timeout=3000)
+                            loc.first.click(timeout=3000)
+                            return 'see more (locator)'
+                    except Exception:
+                        pass
+                    try:
+                        loc = page.locator("text=See more results")
+                        if loc.count() > 0:
+                            loc.first.scroll_into_view_if_needed(timeout=3000)
+                            loc.first.click(timeout=3000)
+                            return 'see more results (text locator)'
+                    except Exception:
+                        pass
                 return str(clicked) if clicked else None
 
             try:
@@ -355,7 +397,7 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                     logger.info("Card cap reached (%d >= %d)", count, max_cards)
                     break
                 if scroll_step % 10 == 0:
-                    logger.info("Scroll tick %d: current real_cards=%d", scroll_step + 1, count)
+                    logger.info("Scroll tick %d: current real_cards=%d see_more_buttons=%d", scroll_step + 1, count, _count_see_more())
                 _safe_eval("() => window.scrollTo(0, document.body.scrollHeight)", default=None, label="scroll")
                 try:
                     page.keyboard.press('End')
@@ -367,6 +409,8 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                     pass
 
                 clicked = _click_see_more()
+                if clicked:
+                    logger.info("Clicked load-more control: %r (scroll_step=%d real_cards=%d)", clicked, scroll_step + 1, count)
                 try:
                     page.wait_for_timeout(SCROLL_WAIT_MS)
                 except Exception:
@@ -374,7 +418,7 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                 if clicked:
                     # Give FB time to render newly loaded results after clicking.
                     try:
-                        page.wait_for_timeout(1500)
+                        page.wait_for_timeout(2000)
                     except Exception:
                         pass
                 # periodic small wait to let lazy render settle on heavy pages
