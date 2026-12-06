@@ -74,6 +74,7 @@ _COUNT_REAL_CARDS_JS = r"""() => {
 _DIAGNOSE_JS = r"""() => {
     const cards = document.querySelectorAll('div.xh8yej3');
     let real = 0, withCta = 0, noCta = 0, noFb = 0, nested = 0, nonAd = 0;
+    let anchors = 0, anchorsLphp = 0, anchorsExt = 0, anchorsFb = 0;
     for (const card of cards) {
         const text = card.innerText || '';
         const hasLibraryId = text.includes('Library ID') || /Library ID\s*[:#]?\s*\d+/.test(text);
@@ -88,24 +89,35 @@ _DIAGNOSE_JS = r"""() => {
         if (hasNestedAd) { nested++; continue; }
         real++;
         let ctas = 0, fb = false;
-        for (const a of card.querySelectorAll('a[href]')) {
-            const h = a.getAttribute('href') || '';
-            if (!h || h.startsWith('#') || h.startsWith('javascript:')) continue;
-            if (h.includes('/ads/library')) continue;
-            if (h.includes('l.facebook.com/l.php') || h.includes('l.php?u=')) { ctas++; continue; }
-            try {
-                const u = new URL(h, location.href);
-                if (u.hostname.includes('facebook.com') || u.hostname.includes('fb.com')) {
-                    if (!h.includes('l.php')) fb = true;
-                } else {
-                    ctas++;
-                }
-            } catch(e) {}
+        const roots = [card];
+        let p = card.parentElement;
+        for (let i = 0; i < 3 && p; i++) { roots.push(p); p = p.parentElement; }
+        const seenA = new Set();
+        for (const root of roots) {
+            for (const a of root.querySelectorAll('a[href]')) {
+                if (seenA.has(a)) continue;
+                seenA.add(a);
+                const h = a.getAttribute('href') || '';
+                if (!h || h.startsWith('#') || h.startsWith('javascript:')) continue;
+                anchors++;
+                if (h.includes('/ads/library')) continue;
+                if (h.includes('l.facebook.com/l.php') || h.includes('l.php?u=')) { ctas++; anchorsLphp++; continue; }
+                try {
+                    const u = new URL(h, location.href);
+                    if (u.hostname.includes('facebook.com') || u.hostname.includes('fb.com')) {
+                        anchorsFb++;
+                        if (!h.includes('l.php')) fb = true;
+                    } else {
+                        ctas++; anchorsExt++;
+                    }
+                } catch(e) {}
+            }
+            if (ctas > 0 && fb) break;
         }
         if (ctas > 0) withCta++; else noCta++;
         if (!fb) noFb++;
     }
-    return {real, withCta, noCta, noFb, nested, nonAd, raw: cards.length};
+    return {real, withCta, noCta, noFb, nested, nonAd, raw: cards.length, anchors, anchorsLphp, anchorsExt, anchorsFb};
 }"""
 
 # Click "See more results" / similar FB Ad Library load-more controls.
@@ -140,34 +152,52 @@ _EXTRACT_CARD_JS = r"""() => {
         return href;
     }
 
+    function collectRoots(card) {
+        const roots = [card];
+        let p = card.parentElement;
+        for (let i = 0; i < 3 && p; i++) { roots.push(p); p = p.parentElement; }
+        return roots;
+    }
+
     function getCtaUrls(card) {
         const urls = [];
         const seenUrls = new Set();
-        for (const a of card.querySelectorAll('a[href]')) {
-            let h = a.getAttribute('href');
-            if (!h || h.startsWith('#') || h.startsWith('javascript:')) continue;
-            if (h.includes('/ads/library')) continue;
-            let real = extractUrl(h);
-            if (!real) continue;
-            try {
-                const u = new URL(real);
-                if (u.hostname.includes('facebook.com') || u.hostname.includes('fb.com')) continue;
-            } catch(e) { continue; }
-            if (seenUrls.has(real)) continue;
-            seenUrls.add(real);
-            urls.push(real);
+        const seenA = new Set();
+        for (const root of collectRoots(card)) {
+            for (const a of root.querySelectorAll('a[href]')) {
+                if (seenA.has(a)) continue;
+                seenA.add(a);
+                let h = a.getAttribute('href');
+                if (!h || h.startsWith('#') || h.startsWith('javascript:')) continue;
+                if (h.includes('/ads/library')) continue;
+                let real = extractUrl(h);
+                if (!real) continue;
+                try {
+                    const u = new URL(real);
+                    if (u.hostname.includes('facebook.com') || u.hostname.includes('fb.com')) continue;
+                } catch(e) { continue; }
+                if (seenUrls.has(real)) continue;
+                seenUrls.add(real);
+                urls.push(real);
+            }
+            if (urls.length > 0) break;
         }
         return urls;
     }
 
     function getFbPageUrl(card) {
-        for (const a of card.querySelectorAll('a[href]')) {
-            const h = a.getAttribute('href');
-            if (h && (h.includes('facebook.com/') || h.includes('fb.com/')) && !h.includes('/ads/library') && !h.includes('l.php')) {
-                try {
-                    const u = new URL(h);
-                    if (u.hostname.includes('facebook.com') || u.hostname.includes('fb.com')) return u.origin + u.pathname.replace(/\\/$/, '');
-                } catch(e) {}
+        const seenA = new Set();
+        for (const root of collectRoots(card)) {
+            for (const a of root.querySelectorAll('a[href]')) {
+                if (seenA.has(a)) continue;
+                seenA.add(a);
+                const h = a.getAttribute('href');
+                if (h && (h.includes('facebook.com/') || h.includes('fb.com/')) && !h.includes('/ads/library') && !h.includes('l.php')) {
+                    try {
+                        const u = new URL(h);
+                        if (u.hostname.includes('facebook.com') || u.hostname.includes('fb.com')) return u.origin + (u.pathname.endsWith('/') ? u.pathname.slice(0, -1) : u.pathname);
+                    } catch(e) {}
+                }
             }
         }
         return null;
@@ -388,19 +418,19 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
             raw_fb_urls = []
             try:
                 raw_fb_urls = page.evaluate(_EXTRACT_CARD_JS)
-            except Exception:
-                # Execution context destroyed (page navigated away, e.g. a
-                # redirect or login/challenge) — reload once and retry.
-                logger.warning(
-                    "Card extraction lost execution context — reloading once",
-                )
+            except Exception as first_exc:
+                msg = str(first_exc)
+                context_lost = "Execution context was destroyed" in msg or "Target closed" in msg or "navigation" in msg.lower()
+                if not context_lost:
+                    logger.exception("Card extraction JS failed: %s", first_exc)
+                    raise
+                # Execution context destroyed (page navigated away) — reload once and retry.
+                logger.warning("Card extraction lost execution context — reloading once: %s", first_exc)
                 try:
                     reload_page()
                     raw_fb_urls = page.evaluate(_EXTRACT_CARD_JS)
                 except Exception as exc:
-                    logger.exception(
-                        "Card extraction failed after reload: %s", exc,
-                    )
+                    logger.exception("Card extraction failed after reload: %s", exc)
                     raise
 
             logger.info("Extracted %d raw card pairs", len(raw_fb_urls))
