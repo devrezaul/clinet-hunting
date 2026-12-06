@@ -347,7 +347,28 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
 
             def _diagnose() -> dict:
                 d = _safe_eval(_DIAGNOSE_JS, default={}, label="diagnose")
-                return d if isinstance(d, dict) else {}
+                if not isinstance(d, dict):
+                    d = {}
+                # Add page clues (login wall / error state) to explain zero-growth cases.
+                try:
+                    page_clues = page.evaluate("""() => {
+                        const t = (document.body?.innerText || '').toLowerCase();
+                        return {
+                            title: document.title || '',
+                            url: location.href || '',
+                            body_len: (document.body?.innerText || '').length,
+                            login: t.includes('log in to see more') || t.includes('log in to continue') || t.includes('create new account'),
+                            checkpoint: t.includes('confirm your identity') || t.includes('we suspended'),
+                            something_wrong: t.includes('something went wrong'),
+                            see_more_results_text: t.includes('see more results'),
+                            end_of_results: t.includes('end of results') || t.includes('no more results'),
+                        };
+                    }""")
+                    if isinstance(page_clues, dict):
+                        d.update(page_clues)
+                except Exception:
+                    pass
+                return d
 
             def _count_see_more() -> int:
                 v = _safe_eval(r"""() => Array.from(document.querySelectorAll('div[role=\"button\"],span[role=\"button\"],a[role=\"button\"],a[role=\"link\"],button,[role=\"button\"]')).filter(el=>{const t=(el.innerText||el.textContent||'').trim().toLowerCase(); if(!t) return false; if(t.includes('click to see more')) return false; return t==='see more'||t==='see more results'||t.includes('see more results')||t.includes('view more results');}).length""", default=0, label='count_see_more')
@@ -359,25 +380,40 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
             def _click_see_more() -> str | None:
                 if not CLICK_SEE_MORE:
                     return None
+                # Prefer Playwright locator click (real pointer events) over JS .click().
+                candidates = [
+                    ("role=button name=see more results", page.get_by_role("button", name=re.compile(r"^see more results$", re.I))),
+                    ("role=button name=see more", page.get_by_role("button", name=re.compile(r"^see more$", re.I))),
+                    ("text=See more results", page.locator("text=See more results")),
+                ]
+                for label, loc in candidates:
+                    try:
+                        n = loc.count()
+                    except Exception:
+                        continue
+                    for i in range(min(n, 5)):
+                        try:
+                            item = loc.nth(i)
+                            box = item.bounding_box()
+                            if not box or box.get("width", 0) <= 0 or box.get("height", 0) <= 0:
+                                continue
+                            txt = ""
+                            try:
+                                txt = (item.inner_text(timeout=1000) or "").strip().lower()
+                            except Exception:
+                                pass
+                            if "click to see more" in txt:
+                                continue
+                            item.scroll_into_view_if_needed(timeout=3000)
+                            try:
+                                item.click(timeout=3000)
+                            except Exception:
+                                page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                            return f"{txt or label} (locator)"
+                        except Exception:
+                            continue
+
                 clicked = _safe_eval(_CLICK_SEE_MORE_JS, default=None, label="click_see_more")
-                if not clicked:
-                    # Fallback: click by visible text via locator (handles anchors/spans).
-                    try:
-                        loc = page.get_by_role('button', name=re.compile(r'^see more results$|^see more$', re.I))
-                        if loc.count() > 0:
-                            loc.first.scroll_into_view_if_needed(timeout=3000)
-                            loc.first.click(timeout=3000)
-                            return 'see more (locator)'
-                    except Exception:
-                        pass
-                    try:
-                        loc = page.locator("text=See more results")
-                        if loc.count() > 0:
-                            loc.first.scroll_into_view_if_needed(timeout=3000)
-                            loc.first.click(timeout=3000)
-                            return 'see more results (text locator)'
-                    except Exception:
-                        pass
                 return str(clicked) if clicked else None
 
             try:
@@ -397,7 +433,11 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                     logger.info("Card cap reached (%d >= %d)", count, max_cards)
                     break
                 if scroll_step % 10 == 0:
-                    logger.info("Scroll tick %d: current real_cards=%d see_more_buttons=%d", scroll_step + 1, count, _count_see_more())
+                    try:
+                        body_len = int(page.evaluate("() => (document.body?.innerText||'').length") or 0)
+                    except Exception:
+                        body_len = -1
+                    logger.info("Scroll tick %d: current real_cards=%d see_more_buttons=%d body_len=%d", scroll_step + 1, count, _count_see_more(), body_len)
                 _safe_eval("() => window.scrollTo(0, document.body.scrollHeight)", default=None, label="scroll")
                 try:
                     page.keyboard.press('End')
@@ -411,16 +451,39 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                 clicked = _click_see_more()
                 if clicked:
                     logger.info("Clicked load-more control: %r (scroll_step=%d real_cards=%d)", clicked, scroll_step + 1, count)
+                    # Wait for new cards to render after click.
+                    grew = False
+                    for _ in range(10):
+                        try:
+                            page.wait_for_timeout(1000)
+                        except Exception:
+                            break
+                        try:
+                            new_count = _count_cards()
+                        except Exception:
+                            new_count = count
+                        if new_count > count:
+                            logger.info("Cards grew after click: %d -> %d", count, new_count)
+                            count = new_count
+                            prev_count = count
+                            stall_count = 0
+                            last_growth_at = _time.monotonic()
+                            grew = True
+                            break
+                    if not grew:
+                        # capture a small clue for debugging
+                        try:
+                            clue = page.evaluate("""() => {
+                                const t=(document.body?.innerText||'').toLowerCase();
+                                return {login: t.includes('log in') || t.includes('login'), something_wrong: t.includes('something went wrong'), see_more: t.includes('see more results'), end: t.includes('end of results')};
+                            }""")
+                        except Exception:
+                            clue = {}
+                        logger.info("No growth after click %r (still %d). clue=%s", clicked, count, clue)
                 try:
                     page.wait_for_timeout(SCROLL_WAIT_MS)
                 except Exception:
                     pass
-                if clicked:
-                    # Give FB time to render newly loaded results after clicking.
-                    try:
-                        page.wait_for_timeout(2000)
-                    except Exception:
-                        pass
                 # periodic small wait to let lazy render settle on heavy pages
                 if scroll_step % 25 == 0 and scroll_step > 0:
                     try:
