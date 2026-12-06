@@ -548,6 +548,10 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                     if isinstance(diag, dict) and (diag.get("login_wall") or diag.get("checkpoint") or diag.get("something_wrong")):
                         logger.warning("Stopping: FB page indicates login_wall/checkpoint/error (no more guest results). diag=%s", {k: diag.get(k) for k in ("login_wall","login_text","checkpoint","something_wrong","body_len","title")})
                         break
+                    # GH runners / guest sessions can be pagination-gated by FB: clicks succeed but no new cards ever render.
+                    if stall_count >= STALL_LIMIT + 5:
+                        logger.warning("Stopping: no new cards after repeated See more clicks; likely FB guest/datacenter pagination limit (not a selector bug). count=%d last_growth_%ds_ago diag_keys=%s", count, int(_time.monotonic() - last_growth_at), {k: diag.get(k) for k in ("login_wall","login_text","checkpoint","something_wrong","see_more_results_text","end_of_results","body_len") } if isinstance(diag, dict) else {})
+                        break
                     # FB sometimes pauses lazy loading; do a few hard recovery attempts before giving up.
                     if stall_count >= STALL_LIMIT + 15:
                         logger.info("Stopping after extended stall at %d real cards", count)
