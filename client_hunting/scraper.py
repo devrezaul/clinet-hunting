@@ -627,32 +627,41 @@ class FacebookScraper:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _build_ads_library_url(niche: str, country: str) -> str:
-        """Build the Facebook Ad Library search URL per spec.
+    def _build_ads_library_url(
+        niche: str,
+        country: str,
+        *,
+        media_type: str | None = None,
+        active_status: str | None = None,
+        search_type: str | None = None,
+        sort_mode: str | None = None,
+    ) -> str:
+        """Build the Facebook Ad Library search URL.
 
-        Spec URL pattern::
-
-            active_status=active&ad_type=all&country={country}
-            &is_targeted_country=false&media_type=video
-            &publisher_platforms[0]=facebook&q={niche}
-            &search_type=keyword_unordered
-            &sort_data[mode]=relevancy_monthly_grouped
-            &sort_data[direction]=desc
-            &start_date[min]={yesterday}&start_date[max]={today}
+        Defaults come from config (env-tunable) so operators can widen/narrow
+        the query without code changes. A broader default (media_type=all,
+        no forced date range) captures far more cards than a narrow
+        yesterday+video-only view.
         """
         from urllib.parse import quote
 
+        cfg = settings
+        media = (media_type if media_type is not None else getattr(cfg, "FB_ADS_MEDIA_TYPE", "all")) or "all"
+        active = (active_status if active_status is not None else getattr(cfg, "FB_ADS_ACTIVE_STATUS", "active")) or "active"
+        stype = (search_type if search_type is not None else getattr(cfg, "FB_ADS_SEARCH_TYPE", "keyword_unordered")) or "keyword_unordered"
+        sort_mode = (sort_mode if sort_mode is not None else getattr(cfg, "FB_ADS_SORT_MODE", "relevancy_monthly_grouped")) or "relevancy_monthly_grouped"
+
         base = "https://www.facebook.com/ads/library/"
         params = (
-            f"active_status=active"
+            f"active_status={quote(str(active))}"
             f"&ad_type=all"
             f"&country={quote(country)}"
             f"&is_targeted_country=false"
-            f"&media_type=video"
+            f"&media_type={quote(str(media))}"
             f"&publisher_platforms[0]=facebook"
             f"&q={quote(niche)}"
-            f"&search_type=keyword_unordered"
-            f"&sort_data[mode]=relevancy_monthly_grouped"
+            f"&search_type={quote(str(stype))}"
+            f"&sort_data[mode]={quote(str(sort_mode))}"
             f"&sort_data[direction]=desc"
         )
         return f"{base}?{params}"

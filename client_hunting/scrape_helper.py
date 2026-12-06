@@ -40,10 +40,12 @@ logging.basicConfig(
 logger = logging.getLogger("scrape_helper")
 
 CARD_SELECTOR = "div.xh8yej3"
-MAX_SCROLLS = 300
-SCROLL_WAIT_MS = 1000
-STALL_LIMIT = 8
-SCROLL_DEADLINE_S = 90
+# Tunable via env; defaults are generous to capture large Ad Library result sets.
+MAX_SCROLLS = int(os.getenv("FB_SCRAPE_MAX_SCROLLS", "800"))
+SCROLL_WAIT_MS = int(os.getenv("FB_SCRAPE_SCROLL_WAIT_MS", "1500"))
+STALL_LIMIT = int(os.getenv("FB_SCRAPE_STALL_LIMIT", "20"))
+SCROLL_DEADLINE_S = int(os.getenv("FB_SCRAPE_DEADLINE_S", "1200"))
+CLICK_SEE_MORE = os.getenv("FB_SCRAPE_CLICK_SEE_MORE", "true").lower() in ("true", "1", "yes")
 
 # Lightweight count of real ad cards (for stall detection). Counts
 # div.xh8yej3 elements that look like actual ad cards, not generic wrappers.
@@ -52,13 +54,15 @@ _COUNT_REAL_CARDS_JS = r"""() => {
     let n = 0;
     for (const card of cards) {
         const text = card.innerText || '';
-        if (!text.includes('Library ID')) continue;
-        if (text.includes('ads use this creative')) continue;
+        const hasLibraryId = text.includes('Library ID') || /Library ID\s*[:#]?\s*\d+/.test(text);
+        if (!hasLibraryId) continue;
+        if (text.includes('ads use this creative') || text.includes('See summary details')) continue;
         // Avoid counting parent wrappers that contain nested ad cards.
         let hasNestedAd = false;
         for (const child of card.querySelectorAll('div.xh8yej3')) {
             const ct = child.innerText || '';
-            if (ct.includes('Library ID') && !ct.includes('ads use this creative')) { hasNestedAd = true; break; }
+            const childHasId = ct.includes('Library ID') || /Library ID\s*[:#]?\s*\d+/.test(ct);
+            if (childHasId && !ct.includes('ads use this creative') && !ct.includes('See summary details')) { hasNestedAd = true; break; }
         }
         if (hasNestedAd) continue;
         n++;
@@ -66,9 +70,64 @@ _COUNT_REAL_CARDS_JS = r"""() => {
     return n;
 }"""
 
+# Diagnostics: why real cards did/didn't produce store candidates.
+_DIAGNOSE_JS = r"""() => {
+    const cards = document.querySelectorAll('div.xh8yej3');
+    let real = 0, withCta = 0, noCta = 0, noFb = 0, nested = 0, nonAd = 0;
+    for (const card of cards) {
+        const text = card.innerText || '';
+        const hasLibraryId = text.includes('Library ID') || /Library ID\s*[:#]?\s*\d+/.test(text);
+        if (!hasLibraryId) { nonAd++; continue; }
+        if (text.includes('ads use this creative') || text.includes('See summary details')) { nonAd++; continue; }
+        let hasNestedAd = false;
+        for (const child of card.querySelectorAll('div.xh8yej3')) {
+            const ct = child.innerText || '';
+            const childHasId = ct.includes('Library ID') || /Library ID\s*[:#]?\s*\d+/.test(ct);
+            if (childHasId && !ct.includes('ads use this creative') && !ct.includes('See summary details')) { hasNestedAd = true; break; }
+        }
+        if (hasNestedAd) { nested++; continue; }
+        real++;
+        let ctas = 0, fb = false;
+        for (const a of card.querySelectorAll('a[href]')) {
+            const h = a.getAttribute('href') || '';
+            if (!h || h.startsWith('#') || h.startsWith('javascript:')) continue;
+            if (h.includes('/ads/library')) continue;
+            if (h.includes('l.facebook.com/l.php') || h.includes('l.php?u=')) { ctas++; continue; }
+            try {
+                const u = new URL(h, location.href);
+                if (u.hostname.includes('facebook.com') || u.hostname.includes('fb.com')) {
+                    if (!h.includes('l.php')) fb = true;
+                } else {
+                    ctas++;
+                }
+            } catch(e) {}
+        }
+        if (ctas > 0) withCta++; else noCta++;
+        if (!fb) noFb++;
+    }
+    return {real, withCta, noCta, noFb, nested, nonAd, raw: cards.length};
+}"""
+
+# Click "See more results" / similar FB Ad Library load-more controls.
+_CLICK_SEE_MORE_JS = r"""() => {
+    const needles = ['see more results', 'see more', 'view more results', 'view more'];
+    const clickables = Array.from(document.querySelectorAll('div[role="button"], span[role="button"], button, a[role="link"]'));
+    for (const el of clickables) {
+        const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+        if (!t) continue;
+        if (needles.some(n => t === n || t.includes(n))) {
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            el.click();
+            return t.slice(0, 60);
+        }
+    }
+    return null;
+}"""
+
 # Extracts (fb_url, cta_urls) pairs from loaded ad cards. Kept as a single
 # source of truth so a retry after "execution context destroyed" reuses it.
-_EXTRACT_CARD_JS = """() => {
+_EXTRACT_CARD_JS = r"""() => {
     const results = [];
     const seen = new Set();
 
@@ -87,7 +146,7 @@ _EXTRACT_CARD_JS = """() => {
         for (const a of card.querySelectorAll('a[href]')) {
             let h = a.getAttribute('href');
             if (!h || h.startsWith('#') || h.startsWith('javascript:')) continue;
-            if (h.includes('/ads/library') || h.includes('source=')) continue;
+            if (h.includes('/ads/library')) continue;
             let real = extractUrl(h);
             if (!real) continue;
             try {
@@ -117,7 +176,16 @@ _EXTRACT_CARD_JS = """() => {
     const cards = document.querySelectorAll('div.xh8yej3');
     for (const card of cards) {
         const text = card.innerText || '';
-        if (!text.includes('Library ID') || text.includes('ads use this creative')) continue;
+        const hasLibraryId = text.includes('Library ID') || /Library ID\s*[:#]?\s*\d+/.test(text);
+        if (!hasLibraryId) continue;
+        if (text.includes('ads use this creative') || text.includes('See summary details')) continue;
+        let hasNestedAd = false;
+        for (const child of card.querySelectorAll('div.xh8yej3')) {
+            const ct = child.innerText || '';
+            const childHasId = ct.includes('Library ID') || /Library ID\s*[:#]?\s*\d+/.test(ct);
+            if (childHasId && !ct.includes('ads use this creative') && !ct.includes('See summary details')) { hasNestedAd = true; break; }
+        }
+        if (hasNestedAd) continue;
         const ctaUrls = getCtaUrls(card);
         if (ctaUrls.length === 0) continue;
         const fbUrl = getFbPageUrl(card);
@@ -193,15 +261,12 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
 
             page.wait_for_timeout(3000)
 
-            prev_count = 0
-            stall_count = 0
-
             def reload_page() -> None:
                 page.goto(url, wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(3000)
 
             import time as _time
-            deadline = _time.monotonic() + SCROLL_DEADLINE_S
+            deadline = _time.monotonic() + max(30, SCROLL_DEADLINE_S)
 
             def _count_cards() -> int:
                 try:
@@ -213,36 +278,64 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                     except Exception:
                         raise
 
+            def _diagnose() -> dict:
+                try:
+                    d = page.evaluate(_DIAGNOSE_JS)
+                    return d if isinstance(d, dict) else {}
+                except Exception:
+                    return {}
+
+            def _click_see_more() -> str | None:
+                if not CLICK_SEE_MORE:
+                    return None
+                try:
+                    clicked = page.evaluate(_CLICK_SEE_MORE_JS)
+                    return str(clicked) if clicked else None
+                except Exception:
+                    return None
+
             try:
                 count = _count_cards()
             except Exception:
                 count = 0
             prev_count = count
             stall_count = 0
+            last_growth_at = _time.monotonic()
+            logger.info("Scroll start niche=%s target=%s max_scrolls=%s stall_limit=%s deadline_s=%s wait_ms=%s", niche, max_cards, MAX_SCROLLS, STALL_LIMIT, SCROLL_DEADLINE_S, SCROLL_WAIT_MS)
 
             for scroll_step in range(MAX_SCROLLS):
                 if _time.monotonic() >= deadline:
-                    logger.info("Scroll deadline reached at %d cards", count)
+                    logger.info("Scroll deadline reached at %d real cards after %ds", count, int(_time.monotonic() - (deadline - max(30, SCROLL_DEADLINE_S))))
                     break
                 if count >= max_cards:
                     logger.info("Card cap reached (%d >= %d)", count, max_cards)
                     break
                 try:
-                    # Scroll both window and last real ad card into view.
-                    page.evaluate("""() => {
+                    # Scroll both window and last real ad card into view; also nudge with End key.
+                    page.evaluate(r"""() => {
                         window.scrollTo(0, document.body.scrollHeight);
                         const cards = Array.from(document.querySelectorAll('div.xh8yej3'));
                         for (let i = cards.length - 1; i >= 0; i--) {
                             const t = cards[i].innerText || '';
-                            if (t.includes('Library ID') && !t.includes('ads use this creative')) {
+                            const hasId = t.includes('Library ID') || /Library ID\s*[:#]?\s*\d+/.test(t);
+                            if (hasId && !t.includes('ads use this creative') && !t.includes('See summary details')) {
                                 cards[i].scrollIntoView({block: 'end'});
                                 break;
                             }
                         }
                     }""")
+                    try:
+                        page.keyboard.press('End')
+                    except Exception:
+                        pass
                 except Exception:
                     pass
+
+                clicked = _click_see_more()
                 page.wait_for_timeout(SCROLL_WAIT_MS)
+                if clicked:
+                    # Give FB time to render newly loaded results after clicking.
+                    page.wait_for_timeout(1500)
 
                 try:
                     count = _count_cards()
@@ -258,21 +351,39 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                         logger.warning("Scroll %d: reload failed — stopping scroll", scroll_step + 1)
                         break
 
-                if count == prev_count:
-                    stall_count += 1
-                else:
-                    if count > prev_count:
-                        logger.info(
-                            "Scroll %d: real_cards=%d (+%d)",
-                            scroll_step + 1, count, count - prev_count,
-                        )
+                if count > prev_count:
+                    logger.info(
+                        "Scroll %d: real_cards=%d (+%d)%s",
+                        scroll_step + 1, count, count - prev_count,
+                        f" clicked={clicked!r}" if clicked else "",
+                    )
                     stall_count = 0
+                    last_growth_at = _time.monotonic()
+                else:
+                    stall_count += 1
+                    # On stalls, try one extra see-more click before giving up.
+                    if stall_count in (3, 7, 12, STALL_LIMIT - 1):
+                        extra = _click_see_more()
+                        if extra:
+                            logger.info("Scroll %d: stall=%d at %d cards; clicked %r", scroll_step + 1, stall_count, count, extra)
+                            page.wait_for_timeout(2000)
+                            try:
+                                new_count = _count_cards()
+                            except Exception:
+                                new_count = count
+                            if new_count > count:
+                                logger.info("Scroll %d: real_cards=%d (+%d) after click", scroll_step + 1, new_count, new_count - count)
+                                count = new_count
+                                stall_count = 0
+                                last_growth_at = _time.monotonic()
                 if stall_count >= STALL_LIMIT:
-                    logger.info("Stall limit reached at %d real cards", count)
+                    diag = _diagnose()
+                    logger.info("Stall limit reached at %d real cards (last_growth_%ds_ago) diag=%s", count, int(_time.monotonic() - last_growth_at), diag)
                     break
                 prev_count = count
 
-            logger.info("Loaded %d real cards for niche=%s", count, niche)
+            diag = _diagnose()
+            logger.info("Loaded %d real cards for niche=%s diag=%s", count, niche, diag)
 
             raw_fb_urls = []
             try:
@@ -295,26 +406,30 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
             logger.info("Extracted %d raw card pairs", len(raw_fb_urls))
 
             seen_pages: dict[str, dict] = {}
+            reject = {"no_store_url": 0, "invalid_store_url": 0, "no_store_root": 0, "no_fb_page": 0, "duplicate_fb_page": 0}
             for raw in raw_fb_urls:
                 fb_url = raw.get("fb_url", "")
                 cta_urls = raw.get("cta_urls", [])
 
-                # First store-like CTA (any of /products/, /collections/,
-                # /pages/, /store/, root, ...) with junk URLs filtered out
+                # First store-like CTA (/products/, /collections/, /pages/) with junk filtered out
                 store_url = _first_store_url(cta_urls)
                 if not store_url:
+                    reject["no_store_url"] += 1
                     continue
 
                 actual_url = FacebookScraper._resolve_facebook_redirect(store_url)
                 if not FacebookScraper._is_valid_store_url(actual_url):
+                    reject["invalid_store_url"] += 1
                     continue
 
                 store_root = FacebookScraper._strip_to_root_domain(actual_url)
                 if not store_root:
+                    reject["no_store_root"] += 1
                     continue
 
                 fb_page = FacebookScraper._canonical_fb_page_url(fb_url)
                 if not fb_page or "facebook.com" not in fb_page:
+                    reject["no_fb_page"] += 1
                     continue
 
                 if fb_page not in seen_pages:
@@ -324,9 +439,11 @@ def scrape(niche: str, country: str, url: str, max_cards: int) -> list[dict]:
                         "niche": niche,
                         "country": country,
                     }
+                else:
+                    reject["duplicate_fb_page"] += 1
 
             stores = list(seen_pages.values())
-            logger.info("After filtering: %d unique stores", len(stores))
+            logger.info("After filtering: %d unique stores (rejects=%s)", len(stores), reject)
             success = True
 
         except Exception as exc:

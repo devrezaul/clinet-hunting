@@ -46,6 +46,22 @@ SCHEDULE_MINUTE: int = int(os.getenv("SCHEDULE_MINUTE", "0"))
 PLAYWRIGHT_HEADLESS: bool = os.getenv("PLAYWRIGHT_HEADLESS", "true").lower() in ("true", "1", "yes")
 
 # ---------------------------------------------------------------------------
+# Facebook Ad Library scrape tuning
+# ---------------------------------------------------------------------------
+FB_ADS_MEDIA_TYPE: str = os.getenv("FB_ADS_MEDIA_TYPE", "all")
+FB_ADS_ACTIVE_STATUS: str = os.getenv("FB_ADS_ACTIVE_STATUS", "active")
+FB_ADS_SEARCH_TYPE: str = os.getenv("FB_ADS_SEARCH_TYPE", "keyword_unordered")
+FB_ADS_SORT_MODE: str = os.getenv("FB_ADS_SORT_MODE", "relevancy_monthly_grouped")
+# 0 disables start_date[min/max] filter (broader, catches more cards).
+FB_ADS_DATE_RANGE_DAYS: int = int(os.getenv("FB_ADS_DATE_RANGE_DAYS", "0"))
+FB_SCRAPE_MAX_CARDS: int = int(os.getenv("FB_SCRAPE_MAX_CARDS", "3000"))
+FB_SCRAPE_MAX_SCROLLS: int = int(os.getenv("FB_SCRAPE_MAX_SCROLLS", "800"))
+FB_SCRAPE_SCROLL_WAIT_MS: int = int(os.getenv("FB_SCRAPE_SCROLL_WAIT_MS", "1500"))
+FB_SCRAPE_STALL_LIMIT: int = int(os.getenv("FB_SCRAPE_STALL_LIMIT", "20"))
+FB_SCRAPE_DEADLINE_S: int = int(os.getenv("FB_SCRAPE_DEADLINE_S", "1200"))
+FB_SCRAPE_CLICK_SEE_MORE: bool = os.getenv("FB_SCRAPE_CLICK_SEE_MORE", "true").lower() in ("true", "1", "yes")
+
+# ---------------------------------------------------------------------------
 # Timeouts
 # ---------------------------------------------------------------------------
 PAGE_NAV_TIMEOUT: int = int(os.getenv("PAGE_NAV_TIMEOUT", "0"))
@@ -94,6 +110,17 @@ settings = type(
         "PAGE_SCROLL_TIMEOUT": PAGE_SCROLL_TIMEOUT,
         "NOTION_RATE_LIMIT_RPS": NOTION_RATE_LIMIT_RPS,
         "NOTION_RATE_LIMIT_BURST": NOTION_RATE_LIMIT_BURST,
+        "FB_ADS_MEDIA_TYPE": FB_ADS_MEDIA_TYPE,
+        "FB_ADS_ACTIVE_STATUS": FB_ADS_ACTIVE_STATUS,
+        "FB_ADS_SEARCH_TYPE": FB_ADS_SEARCH_TYPE,
+        "FB_ADS_SORT_MODE": FB_ADS_SORT_MODE,
+        "FB_ADS_DATE_RANGE_DAYS": FB_ADS_DATE_RANGE_DAYS,
+        "FB_SCRAPE_MAX_CARDS": FB_SCRAPE_MAX_CARDS,
+        "FB_SCRAPE_MAX_SCROLLS": FB_SCRAPE_MAX_SCROLLS,
+        "FB_SCRAPE_SCROLL_WAIT_MS": FB_SCRAPE_SCROLL_WAIT_MS,
+        "FB_SCRAPE_STALL_LIMIT": FB_SCRAPE_STALL_LIMIT,
+        "FB_SCRAPE_DEADLINE_S": FB_SCRAPE_DEADLINE_S,
+        "FB_SCRAPE_CLICK_SEE_MORE": FB_SCRAPE_CLICK_SEE_MORE,
         "NICHES_FILE": NICHES_FILE,
         "NICHE_GROUPS_FILE": NICHE_GROUPS_FILE,
         "COUNTRIES_FILE": COUNTRIES_FILE,

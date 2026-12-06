@@ -43,6 +43,8 @@ from client_hunting.config import (
     CLIENT_HUNTING_LOG_PATH,
     CLIENT_HUNTING_DIR,
 )
+from client_hunting import config as _config
+settings = _config.settings
 from client_hunting.connectivity import ConnectivityMonitor
 from client_hunting.database import ClientHuntingDB
 from client_hunting.scraper import FacebookScraper
@@ -628,7 +630,12 @@ class ClientHuntingOrchestrator:
             scraped_stores: list[dict[str, Any]] = []
 
             scrape_url = FacebookScraper._build_ads_library_url(niche, country)
-            scrape_url = self._add_date_range(scrape_url)
+            date_range_days = int(getattr(settings, "FB_ADS_DATE_RANGE_DAYS", 0) or 0)
+            if date_range_days > 0:
+                scrape_url = self._add_date_range(scrape_url, days=date_range_days)
+            max_cards = int(getattr(settings, "FB_SCRAPE_MAX_CARDS", 3000) or 3000)
+            scrape_timeout_s = max(600, int(getattr(settings, "FB_SCRAPE_DEADLINE_S", 1200) or 1200) + 120)
+            logger.info("Scrape URL niche=%s country=%s max_cards=%s timeout_s=%s url=%s", niche, country, max_cards, scrape_timeout_s, scrape_url)
 
             max_attempts = 3
             for attempt in range(1, max_attempts + 1):
@@ -641,13 +648,13 @@ class ClientHuntingOrchestrator:
                         "--niche", niche,
                         "--country", country,
                         "--url", scrape_url,
-                        "--max-cards", "3000",
+                        "--max-cards", str(max_cards),
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                     )
                     try:
                         stdout, stderr = await asyncio.wait_for(
-                            proc.communicate(), timeout=600,
+                            proc.communicate(), timeout=scrape_timeout_s,
                         )
                         raw_stderr = (stderr or b"").decode("utf-8", errors="replace")
                         stderr_text = raw_stderr[:500]
@@ -2345,22 +2352,21 @@ class ClientHuntingOrchestrator:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _add_date_range(url: str) -> str:
-        """Append ``start_date[min]`` and ``start_date[max]`` for a
-        yesterday-to-today lookback.
+    def _add_date_range(url: str, *, days: int = 1) -> str:
+        """Append ``start_date[min]`` and ``start_date[max]`` lookback.
 
-        Matches the spec::
-
-            start_date[min]={yesterday_date}
-            start_date[max]={today_date}
+        ``days=1`` keeps the previous yesterday-to-today behavior.
+        Larger values widen the window; callers can skip this entirely
+        for the broadest possible capture.
         """
         from urllib.parse import urlencode, urlparse, urlunparse, parse_qs
 
+        days = max(1, int(days or 1))
         today = date.today()
-        yesterday = today - timedelta(days=1)
+        start = today - timedelta(days=days)
         parsed = urlparse(url)
         params = parse_qs(parsed.query, keep_blank_values=True)
-        params["start_date[min]"] = [yesterday.isoformat()]
+        params["start_date[min]"] = [start.isoformat()]
         params["start_date[max]"] = [today.isoformat()]
         new_qs = urlencode(params, doseq=True)
         parsed = parsed._replace(query=new_qs)
